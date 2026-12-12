@@ -3,7 +3,7 @@
 //! id, which is what the server's catalogue is keyed by.
 
 use crate::library::Track;
-use crate::transitions::Transition;
+use crate::transitions::{Blend, Transition};
 use serde::{Deserialize, Serialize};
 
 /// A library track, as a list shows it.
@@ -76,6 +76,9 @@ pub struct Way {
     pub drop_lands: Option<f64>,
     #[serde(default)]
     pub cuts_drop: bool,
+    /// How it is to be blended; absent leaves it to the render's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<Blend>,
 }
 
 impl Way {
@@ -95,6 +98,7 @@ impl Way {
             into_at: (into.start, into.end),
             drop_lands: transition.drop_lands,
             cuts_drop: transition.cuts_drop,
+            blend: transition.blend,
         }
     }
 
@@ -111,6 +115,7 @@ impl Way {
             energy: self.energy,
             drop_lands: self.drop_lands,
             cuts_drop: self.cuts_drop,
+            blend: self.blend,
         }
     }
 }
@@ -294,6 +299,16 @@ pub struct JobStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blend_is_named_in_kebab_case_and_a_way_without_one_reads_as_before() {
+        assert_eq!(serde_json::to_string(&Blend::BassSwap).unwrap(), "\"bass-swap\"");
+        assert_eq!(serde_json::from_str::<Blend>("\"cut\"").unwrap(), Blend::Cut);
+        let way = r#"{"to":1,"score":0.5,"sound":0.9,"ratio":1.0,"key_steps":null,"energy":null,"out":0,"out_at":[0.0,1.0],"into":0,"into_at":[0.0,1.0]}"#;
+        let way: Way = serde_json::from_str(way).unwrap();
+        assert_eq!(way.blend, None);
+        assert!(!serde_json::to_string(&way).unwrap().contains("blend"));
+    }
 
     #[test]
     fn references_read_as_selections() {

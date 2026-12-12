@@ -26,7 +26,7 @@
 
 use crate::library::Track;
 use crate::segments::Segment;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 
 const SOUND: f64 = 0.55;
@@ -263,6 +263,20 @@ fn best_sound(playing: &Track, next: &Track) -> Option<f64> {
         .max_by(f64::total_cmp)
 }
 
+/// How a transition hands over, when it is not left to the render's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Blend {
+    /// The mids and highs cross over the phrase, the basses trade at the
+    /// downbeat in the middle.
+    BassSwap,
+    /// Everything crosses over the phrase, equal-power.
+    Crossfade,
+    /// One track gives way to the other in a few milliseconds, at the
+    /// downbeat in the middle.
+    Cut,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Transition {
     /// Index of the incoming track in the list it was chosen from.
@@ -284,6 +298,8 @@ pub struct Transition {
     pub drop_lands: Option<f64>,
     /// Whether a drop of either track falls inside the mix and is lost.
     pub cuts_drop: bool,
+    /// How it is blended; none leaves it to the render's `bass_swap`.
+    pub blend: Option<Blend>,
 }
 
 impl Transition {
@@ -402,7 +418,7 @@ pub fn from_allowed<T: Borrow<Track> + Sync>(
                     let out_voice = playing.vocals.as_ref().map_or(0.0, |heard| heard.how_much(out));
                     let into_voice = next.vocals.as_ref().map_or(0.0, |heard| heard.how_much(into));
                     let (drop_lands, cuts_drop) = drop_fit(playing, a, next, b, ratio);
-                    let mut transition = Transition { to, out, into, score: 0.0, sound, ratio, key_steps, energy, drop_lands, cuts_drop };
+                    let mut transition = Transition { to, out, into, score: 0.0, sound, ratio, key_steps, energy, drop_lands, cuts_drop, blend: None };
                     transition.score = SOUND * options.sound.score(sound) + tempo + KEY * key + ENERGY * energy_score
                         - CLASH * out_voice * into_voice
                         - INTERRUPTS * out_voice.max(into_voice)

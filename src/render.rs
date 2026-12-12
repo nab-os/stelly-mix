@@ -11,7 +11,9 @@
 //! tracks' mids and highs cross over the phrase, equal-power, while the
 //! incoming bass is held back until the downbeat in the middle, where the
 //! basses trade places. Two kicks and two basslines never play over each
-//! other. Or, with `bass_swap` off, a plain equal-power crossfade.
+//! other. Or, with `bass_swap` off, a plain equal-power crossfade. A
+//! transition can name its own blend, a bass swap, a crossfade or a cut at the
+//! downbeat in the middle, whatever `bass_swap` says.
 //!
 //! Every track is brought to the quietest one's loudness, and the whole
 //! render sits 3 dB under that, so a transition, where two play, has room; a
@@ -23,7 +25,7 @@
 
 use crate::decode::Stereo;
 use crate::library::Track;
-use crate::transitions::{fold, Transition};
+use crate::transitions::{fold, Blend, Transition};
 use anyhow::{ensure, Context, Result};
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 use std::io::Write;
@@ -35,6 +37,9 @@ const CROSSOVER_HZ: f64 = 150.0;
 /// How long the basses take to trade places: short enough to land on the
 /// beat, long enough not to click.
 const SWAP_SECONDS: f64 = 0.03;
+/// How long a cut takes to hand over, ending on the swap: a hard cut with its
+/// edges rounded, so that it does not click.
+const CUT_SECONDS: f64 = 0.010;
 /// How far under the quietest track the render is set. Masters peak at full
 /// scale, and two of them beat-matched, at the middle of an equal-power
 /// blend, reach 1.4: 3 dB is room enough that the limiter only touches the
@@ -72,7 +77,9 @@ impl Default for Settings {
 pub struct Cue {
     /// When each track starts to be heard.
     pub enters: f64,
-    /// The transition out of it, and where its bass hands over, but for the last.
+    /// The transition out of it, and where its bass hands over, but for the
+    /// last. A cut's transition is the few milliseconds it takes, and it has
+    /// no bass swap.
     pub transition: Option<(f64, f64)>,
     pub swap: Option<f64>,
 }
@@ -141,7 +148,8 @@ pub fn render_chain(
             .filter(|d| *d > out.start && *d < out.end)
             .min_by(|x, y| (x - middle).abs().total_cmp(&(y - middle).abs()))
             .unwrap_or(middle);
-        let window = (at(out.start), at(out.end), at(swap));
+        let kind = transition.blend.unwrap_or(if settings.bass_swap { Blend::BassSwap } else { Blend::Crossfade });
+        let window = (at(out.start), at(out.end), at(swap), kind);
         offsets.push(window.0 - into.start * rates[k + 1]);
         windows.push(window);
     }
@@ -184,18 +192,20 @@ pub fn render_chain(
             let t = (from + i) as isize;
             let s = |x: f64| (x * rate as f64).round() as isize;
             let mut g = (1.0, 1.0);
-            if let Some((start, end, swap)) = incoming {
-                let (_, b) = blend(t, s(start), s(end), s(swap), rate, settings.bass_swap);
+            if let Some((start, end, swap, kind)) = incoming {
+                let (_, b) = blend(t, s(start), s(end), s(swap), rate, kind);
                 g = (g.0 * b.0, g.1 * b.1);
             }
-            if let Some((start, end, swap)) = outgoing {
-                let (a, _) = blend(t, s(start), s(end), s(swap), rate, settings.bass_swap);
+            if let Some((start, end, swap, kind)) = outgoing {
+                let (a, _) = blend(t, s(start), s(end), s(swap), rate, kind);
                 g = (g.0 * a.0, g.1 * a.1);
             }
             g
         };
+        // Only a bass swap tells the bass from the rest.
+        let split = incoming.is_some_and(|w| w.3 == Blend::BassSwap) || outgoing.is_some_and(|w| w.3 == Blend::BassSwap);
         for (channel, out) in [(l, &mut left), (r, &mut right)] {
-            let low = if settings.bass_swap { lowpass(&channel, rate) } else { vec![0.0; channel.len()] };
+            let low = if split { lowpass(&channel, rate) } else { vec![0.0; channel.len()] };
             for (i, (&x, &lo)) in channel.iter().zip(&low).enumerate() {
                 let (bass, rest) = gains(i);
                 out[from + i] += gain * (lo as f64 * bass + (x - lo) as f64 * rest) as f32;
@@ -212,8 +222,11 @@ pub fn render_chain(
     let cues = (0..n)
         .map(|k| Cue {
             enters: enters[k],
-            transition: windows.get(k).map(|w| (w.0, w.1)),
-            swap: windows.get(k).filter(|_| settings.bass_swap).map(|w| w.2),
+            transition: windows.get(k).map(|w| match w.3 {
+                Blend::Cut => (w.2 - CUT_SECONDS, w.2),
+                _ => (w.0, w.1),
+            }),
+            swap: windows.get(k).filter(|w| w.3 == Blend::BassSwap).map(|w| w.2),
         })
         .collect();
     Ok(Rendered {
@@ -223,23 +236,34 @@ pub fn render_chain(
 }
 
 /// (bass, rest) gains of the outgoing and incoming tracks at sample `t` of a
-/// transition from `from` to `to`, a bass swap at `swap` or a crossfade.
-fn blend(t: isize, from: isize, to: isize, swap: isize, rate: u32, bass_swap: bool) -> ((f64, f64), (f64, f64)) {
+/// transition from `from` to `to`, a bass swap or a crossfade over it, or a
+/// cut at `swap`.
+fn blend(t: isize, from: isize, to: isize, swap: isize, rate: u32, kind: Blend) -> ((f64, f64), (f64, f64)) {
     // Before the transition and after it nothing moves: no trigonometry for
     // the minutes either side of it.
-    let ramp = if bass_swap { (SWAP_SECONDS * rate as f64) as isize } else { 0 };
-    let (first, last) = if bass_swap { (from.min(swap - ramp), to.max(swap)) } else { (from, to) };
+    let ramp = match kind {
+        Blend::BassSwap => (SWAP_SECONDS * rate as f64) as isize,
+        Blend::Cut => ((CUT_SECONDS * rate as f64) as isize).max(1),
+        Blend::Crossfade => 0,
+    };
+    let (first, last) = match kind {
+        Blend::BassSwap => (from.min(swap - ramp), to.max(swap)),
+        Blend::Cut => (swap - ramp, swap),
+        Blend::Crossfade => (from, to),
+    };
     if t <= first {
         return ((1.0, 1.0), (0.0, 0.0));
     }
     if t >= last {
         return ((0.0, 0.0), (1.0, 1.0));
     }
-    if bass_swap {
-        swap_gains(t, from, to, swap, rate)
-    } else {
-        let fade = progress(t, from, to) * FRAC_PI_2;
-        ((fade.cos(), fade.cos()), (fade.sin(), fade.sin()))
+    match kind {
+        Blend::BassSwap => swap_gains(t, from, to, swap, rate),
+        Blend::Crossfade | Blend::Cut => {
+            let (start, end) = if kind == Blend::Cut { (first, last) } else { (from, to) };
+            let fade = progress(t, start, end) * FRAC_PI_2;
+            ((fade.cos(), fade.cos()), (fade.sin(), fade.sin()))
+        }
     }
 }
 
@@ -556,12 +580,12 @@ mod tests {
 
     #[test]
     fn nothing_moves_outside_a_transition() {
-        for bass_swap in [true, false] {
+        for kind in [Blend::BassSwap, Blend::Crossfade, Blend::Cut] {
             let (from, to, swap) = (RATE as isize, 9 * RATE as isize, 5 * RATE as isize);
-            assert_eq!(blend(0, from, to, swap, RATE, bass_swap), ((1.0, 1.0), (0.0, 0.0)));
-            assert_eq!(blend(20 * RATE as isize, from, to, swap, RATE, bass_swap), ((0.0, 0.0), (1.0, 1.0)));
+            assert_eq!(blend(0, from, to, swap, RATE, kind), ((1.0, 1.0), (0.0, 0.0)));
+            assert_eq!(blend(20 * RATE as isize, from, to, swap, RATE, kind), ((0.0, 0.0), (1.0, 1.0)));
             // And the shortcut meets the curve where it ends.
-            let ((a_bass, a_rest), (b_bass, b_rest)) = blend(to - 1, from, to, swap, RATE, bass_swap);
+            let ((a_bass, a_rest), (b_bass, b_rest)) = blend(to - 1, from, to, swap, RATE, kind);
             assert!(a_rest < 1e-3 && b_rest > 0.999 && a_bass < 1e-3 && b_bass > 0.999);
         }
     }
@@ -598,4 +622,97 @@ mod tests {
         assert!((left[RATE as usize * 3 / 2] - quiet).abs() < 1e-3, "the quiet part was touched");
     }
 
+    /// A track of `hz`'s tone, `seconds` long.
+    fn tone(hz: f64, seconds: f64) -> Stereo {
+        let signal = sine(hz, seconds);
+        Stereo { left: signal.clone(), right: signal, rate: RATE }
+    }
+
+    /// How much of `hz` there is in the 20 ms of `signal` around `at`
+    /// seconds: a whole number of cycles of the tones used, so the other
+    /// tone adds nothing.
+    fn level(signal: &[f32], hz: f64, at: f64) -> f64 {
+        let (from, len) = (((at - 0.010) * RATE as f64) as usize, (0.020 * RATE as f64) as usize);
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, v) in signal[from..from + len].iter().enumerate() {
+            let phase = 2.0 * PI * hz * (from + i) as f64 / RATE as f64;
+            re += *v as f64 * phase.cos();
+            im += *v as f64 * phase.sin();
+        }
+        2.0 * re.hypot(im) / len as f64
+    }
+
+    /// Two tracks, a 1 kHz tone into a 3 kHz one over the first phrase of
+    /// each, 8 to 24 seconds in, the swap at 16, as a chain.
+    fn chain(downbeats: bool, blend: Option<Blend>, bass_swap: bool) -> Rendered {
+        use crate::transitions::tests::track;
+        let mut a = track("a", &[0, 1], false);
+        let b = track("b", &[2, 3], false);
+        if !downbeats {
+            a.analysis.downbeats.clear();
+        }
+        let transition = Transition { to: 1, out: 0, into: 0, score: 0.5, sound: 0.9, ratio: 1.0, key_steps: None, energy: None, drop_lands: None, cuts_drop: false, blend };
+        let settings = Settings { keylock: false, bass_swap };
+        let audio = [tone(1000.0, 40.0), tone(3000.0, 40.0)];
+        render_chain(&[&a, &b], &[transition], 0.0, 30.0, &settings, |i| Ok(Stereo { left: audio[i].left.clone(), right: audio[i].right.clone(), rate: RATE })).unwrap()
+    }
+
+    #[test]
+    fn a_crossfade_blend_overrides_bass_swap_settings() {
+        let rendered = chain(true, Some(Blend::Crossfade), true);
+        assert_eq!(rendered.cues[0].swap, None);
+        assert_eq!(rendered.cues[0].transition, Some((8.0, 24.0)));
+        let left = &rendered.audio.left;
+        // Each tone's level where it plays alone is what it is worth whole.
+        let (whole_out, whole_in) = (level(left, 1000.0, 4.0), level(left, 3000.0, 28.0));
+        let (out, into) = (level(left, 1000.0, 16.0) / whole_out, level(left, 3000.0, 16.0) / whole_in);
+        assert!((out * out + into * into - 1.0).abs() < 1e-3, "{out} {into}");
+        assert!((out - (FRAC_PI_2 / 2.0).cos()).abs() < 1e-2, "{out}");
+    }
+
+    #[test]
+    fn a_cut_blend_hands_over_at_the_swap_within_10ms() {
+        let rendered = chain(true, Some(Blend::Cut), true);
+        let swap = 16.0;
+        assert_eq!(rendered.cues[0].swap, None);
+        let (start, end) = rendered.cues[0].transition.unwrap();
+        assert!((start - (swap - 0.010)).abs() < 1e-9 && end == swap, "{start} {end}");
+        let left = &rendered.audio.left;
+        let (whole_out, whole_in) = (level(left, 1000.0, 4.0), level(left, 3000.0, 28.0));
+        // The 20 ms windows sit clear of the 10 ms ramp.
+        assert!((level(left, 1000.0, swap - 0.030) / whole_out - 1.0).abs() < 1e-2);
+        assert!(level(left, 3000.0, swap - 0.030) / whole_in < 1e-2);
+        assert!(level(left, 1000.0, swap + 0.030) / whole_out < 1e-2);
+        assert!((level(left, 3000.0, swap + 0.030) / whole_in - 1.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn a_track_without_downbeats_cuts_at_the_phrase_middle() {
+        for blend in [Blend::Cut, Blend::Crossfade] {
+            let rendered = chain(false, Some(blend), true);
+            assert!(rendered.audio.left.iter().chain(&rendered.audio.right).all(|v| v.is_finite()), "{blend:?}");
+            let left = &rendered.audio.left;
+            let (whole_out, whole_in) = (level(left, 1000.0, 4.0), level(left, 3000.0, 28.0));
+            if blend == Blend::Cut {
+                // The middle of the phrase from 8 to 24.
+                let (start, end) = rendered.cues[0].transition.unwrap();
+                assert!((start - 15.990).abs() < 1e-9 && end == 16.0, "{start} {end}");
+                assert!(level(left, 1000.0, 15.97) / whole_out > 0.99);
+                assert!(level(left, 1000.0, 16.03) / whole_out < 1e-2);
+                assert!(level(left, 3000.0, 16.03) / whole_in > 0.99);
+            }
+        }
+    }
+
+    #[test]
+    fn no_blend_renders_as_before() {
+        // With no blend the settings decide: a bass swap, or a crossfade.
+        for (bass_swap, blend) in [(true, Blend::BassSwap), (false, Blend::Crossfade)] {
+            let (none, named) = (chain(true, None, bass_swap), chain(true, Some(blend), bass_swap));
+            assert_eq!(none.audio.left, named.audio.left);
+            assert_eq!(none.audio.right, named.audio.right);
+            assert_eq!(format!("{:?}", none.cues), format!("{:?}", named.cues));
+            assert_eq!(none.cues[0].swap.is_some(), bass_swap);
+        }
+    }
 }

@@ -83,6 +83,7 @@ impl Step {
             energy: self.energy,
             drop_lands: self.drop_lands,
             cuts_drop: self.cuts_drop,
+            blend: None,
         }
     }
 }
@@ -604,7 +605,7 @@ mod tests {
     fn plan(tracks: Vec<usize>) -> Plan {
         let transitions = tracks
             .windows(2)
-            .map(|pair| Transition { to: pair[1], out: 1, into: 0, score: 0.5, sound: 0.9, ratio: 1.0, key_steps: Some(0), energy: Some(0.0), drop_lands: None, cuts_drop: false })
+            .map(|pair| Transition { to: pair[1], out: 1, into: 0, score: 0.5, sound: 0.9, ratio: 1.0, key_steps: Some(0), energy: Some(0.0), drop_lands: None, cuts_drop: false, blend: None })
             .collect();
         Plan { tracks, transitions, seconds: 600.0, score: 1.0 }
     }
