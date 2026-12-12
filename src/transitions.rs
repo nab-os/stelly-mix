@@ -381,17 +381,7 @@ pub fn from_allowed<T: Borrow<Track> + Sync>(
             return None;
         }
         {
-            let ratio = fold(next.bpm()? / bpm);
-            let stretch = (ratio - 1.0).abs();
-            if stretch > options.max_stretch {
-                return None;
-            }
-            let key_steps = match (&playing.analysis.key, &next.analysis.key) {
-                (Some(a), Some(b)) if a.strength >= KEY_STRENGTH && b.strength >= KEY_STRENGTH => a.distance(b),
-                _ => None,
-            };
-            let track_key = key_score(key_steps);
-            let tempo = TEMPO * (1.0 - stretch / options.max_stretch);
+            let fit = Fit::of(playing, next, bpm, options)?;
 
             // Every pair of phrases scored whole, and the best kept: a pair
             // that sounds a touch less alike but keeps two voices apart,
@@ -400,31 +390,7 @@ pub fn from_allowed<T: Borrow<Track> + Sync>(
             let ins = entries(next);
             outs.iter()
                 .flat_map(|&out| ins.iter().map(move |&into| (out, into)))
-                .map(|(out, into)| {
-                    let (a, b) = (&playing.segments[out], &next.segments[into]);
-                    let sound = cosine(&a.embedding, &b.embedding);
-                    let energy = a.loudness.zip(b.loudness).map(|(a, b)| b - a);
-                    let energy_score = energy.map_or(0.5, |e| 1.0 - (e.abs() / ENERGY_RANGE).min(1.0));
-                    let phrase_key = match (&a.key, &b.key) {
-                        (Some(x), Some(y)) if x.strength >= PHRASE_KEY_STRENGTH && y.strength >= PHRASE_KEY_STRENGTH => {
-                            Some(key_score(x.distance(y)))
-                        }
-                        _ => None,
-                    };
-                    let key = phrase_key.map_or(track_key, |p| (track_key + p) / 2.0);
-                    // Voices: a track nobody has listened to scores as it
-                    // always did, so the ranking only changes where something
-                    // is known.
-                    let out_voice = playing.vocals.as_ref().map_or(0.0, |heard| heard.how_much(out));
-                    let into_voice = next.vocals.as_ref().map_or(0.0, |heard| heard.how_much(into));
-                    let (drop_lands, cuts_drop) = drop_fit(playing, a, next, b, ratio);
-                    let mut transition = Transition { to, out, into, score: 0.0, sound, ratio, key_steps, energy, drop_lands, cuts_drop, blend: None };
-                    transition.score = SOUND * options.sound.score(sound) + tempo + KEY * key + ENERGY * energy_score
-                        - CLASH * out_voice * into_voice
-                        - INTERRUPTS * out_voice.max(into_voice)
-                        + transition.drop_score();
-                    transition
-                })
+                .map(|(out, into)| score_pair(playing, next, to, out, into, &fit, options))
                 // A pair that sounds nothing alike is no mix, however well
                 // its tempo and key would carry it.
                 .filter(|t| t.sound >= floor)
@@ -453,6 +419,108 @@ pub fn from_allowed<T: Borrow<Track> + Sync>(
     best.sort_by(|a, b| b.score.total_cmp(&a.score));
     // One way into each recording: the best of its copies.
     one_per_recording(best, others)
+}
+
+/// What two tracks share whatever phrases are mixed: the tempo ratio, the key
+/// distance, and the tempo's part of the score.
+struct Fit {
+    ratio: f64,
+    key_steps: Option<u32>,
+    track_key: f64,
+    tempo: f64,
+}
+
+impl Fit {
+    /// None when the stretch to `bpm` is more than `options` allows, or `next`
+    /// has no tempo.
+    fn of(playing: &Track, next: &Track, bpm: f64, options: &Options) -> Option<Fit> {
+        let ratio = fold(next.bpm()? / bpm);
+        let stretch = (ratio - 1.0).abs();
+        if stretch > options.max_stretch {
+            return None;
+        }
+        let key_steps = match (&playing.analysis.key, &next.analysis.key) {
+            (Some(a), Some(b)) if a.strength >= KEY_STRENGTH && b.strength >= KEY_STRENGTH => a.distance(b),
+            _ => None,
+        };
+        Some(Fit {
+            ratio,
+            key_steps,
+            track_key: key_score(key_steps),
+            tempo: TEMPO * (1.0 - stretch / options.max_stretch),
+        })
+    }
+}
+
+/// One phrase pair scored whole. `from_allowed` and `pairs` both score
+/// through this, so a pair never scores differently in the two.
+fn score_pair(playing: &Track, next: &Track, to: usize, out: usize, into: usize, fit: &Fit, options: &Options) -> Transition {
+    let (a, b) = (&playing.segments[out], &next.segments[into]);
+    let sound = cosine(&a.embedding, &b.embedding);
+    let energy = a.loudness.zip(b.loudness).map(|(a, b)| b - a);
+    let energy_score = energy.map_or(0.5, |e| 1.0 - (e.abs() / ENERGY_RANGE).min(1.0));
+    let phrase_key = match (&a.key, &b.key) {
+        (Some(x), Some(y)) if x.strength >= PHRASE_KEY_STRENGTH && y.strength >= PHRASE_KEY_STRENGTH => Some(key_score(x.distance(y))),
+        _ => None,
+    };
+    let key = phrase_key.map_or(fit.track_key, |p| (fit.track_key + p) / 2.0);
+    // Voices: a track nobody has listened to scores as it always did, so the
+    // ranking only changes where something is known.
+    let out_voice = playing.vocals.as_ref().map_or(0.0, |heard| heard.how_much(out));
+    let into_voice = next.vocals.as_ref().map_or(0.0, |heard| heard.how_much(into));
+    let (drop_lands, cuts_drop) = drop_fit(playing, a, next, b, fit.ratio);
+    let mut transition = Transition {
+        to,
+        out,
+        into,
+        score: 0.0,
+        sound,
+        ratio: fit.ratio,
+        key_steps: fit.key_steps,
+        energy,
+        drop_lands,
+        cuts_drop,
+        blend: None,
+    };
+    transition.score = SOUND * options.sound.score(sound) + fit.tempo + KEY * key + ENERGY * energy_score
+        - CLASH * out_voice * into_voice
+        - INTERRUPTS * out_voice.max(into_voice)
+        + transition.drop_score();
+    transition
+}
+
+/// Every way from `playing` into `next` (track `to`): each phrase pair
+/// `from_allowed` would consider, scored as it scores them, above the sound
+/// floor and within the stretch allowed from `options.tempo` (or the playing
+/// track's), best first. With `out_after`, only out phrases starting at or
+/// after that second of `playing`, and then from anywhere in it rather than
+/// only its second half: a mix now leaves from the soonest way out.
+pub fn pairs(playing: &Track, next: &Track, to: usize, options: &Options, out_after: Option<f64>) -> Vec<Transition> {
+    let Some(bpm) = options.tempo.or(playing.bpm()).filter(|b| b.is_finite() && *b > 0.0) else {
+        return Vec::new();
+    };
+    if next.path == playing.path || same_recording(playing, next) {
+        return Vec::new();
+    }
+    let Some(fit) = Fit::of(playing, next, bpm, options) else {
+        return Vec::new();
+    };
+    let outs: Vec<usize> = match out_after {
+        Some(after) => (0..playing.segments.len()).filter(|&i| playing.segments[i].start >= after).collect(),
+        None => half(playing, false),
+    };
+    let floor = options.sound.floor();
+    let ins = entries(next);
+    let mut ways: Vec<Transition> = outs
+        .iter()
+        .flat_map(|&out| ins.iter().map(move |&into| (out, into)))
+        .map(|(out, into)| score_pair(playing, next, to, out, into, &fit, options))
+        .filter(|t| t.sound >= floor)
+        .collect();
+    // Of equal scores the later pair first, as `max_by` picks in `from_allowed`.
+    ways.reverse();
+    ways.sort_by(|a, b| b.score.total_cmp(&a.score));
+    ways
 }
 
 /// Steps round the Camelot wheel as a score: the same key or a neighbour is
@@ -743,6 +811,49 @@ pub(crate) mod tests {
         // And alone it is not a middling 0.5 by default: it sounds like the
         // playing track's end, more than most pairs do.
         assert!(score(&alone) > 0.8, "{}", score(&alone));
+    }
+
+    #[test]
+    fn pairs_best_is_from_allowed_choice() {
+        let playing = track("a", &[1, 1, 2, 2], false);
+        let next = track("b", &[2, 3, 4, 5], false);
+        let options = Options::default();
+        let chosen = &from(&playing, std::slice::from_ref(&next), &options)[0];
+        let ways = pairs(&playing, &next, 0, &options, None);
+        assert_eq!((ways[0].out, ways[0].into, ways[0].score), (chosen.out, chosen.into, chosen.score));
+        assert!(ways[0].blend.is_none());
+    }
+
+    #[test]
+    fn pairs_are_sorted_and_distinct() {
+        let playing = track("a", &[1, 1, 2, 2], false);
+        let next = track("b", &[2, 3, 4, 5], false);
+        let ways = pairs(&playing, &next, 0, &Options::default(), None);
+        assert!(ways.len() > 1);
+        assert!(ways.windows(2).all(|w| w[0].score >= w[1].score));
+        let mut seen = std::collections::HashSet::new();
+        assert!(ways.iter().all(|t| seen.insert((t.out, t.into))));
+    }
+
+    #[test]
+    fn pairs_out_after_skips_earlier_phrases() {
+        let playing = track("a", &[1, 1, 2, 2], false);
+        let next = track("b", &[2, 3, 4, 5], false);
+        let after = playing.segments[1].start;
+        let ways = pairs(&playing, &next, 0, &Options::default(), Some(after));
+        assert!(!ways.is_empty());
+        assert!(ways.iter().all(|t| playing.segments[t.out].start >= after));
+        assert!(ways.iter().any(|t| playing.segments[t.out].start < playing.analysis.seconds / 2.0), "first-half phrases are offered after it");
+        let all = pairs(&playing, &next, 0, &Options::default(), None);
+        assert!(all.iter().all(|t| playing.segments[t.out].start >= playing.analysis.seconds / 2.0 - 1e-6));
+    }
+
+    #[test]
+    fn pairs_out_of_tempo_is_empty() {
+        let playing = track("a", &[1, 1, 2, 2], false);
+        let next = track("b", &[2, 3, 4, 5], false);
+        let options = Options { tempo: Some(160.0), ..Default::default() };
+        assert!(pairs(&playing, &next, 0, &options, None).is_empty());
     }
 
     #[test]
