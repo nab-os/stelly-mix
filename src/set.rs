@@ -151,7 +151,7 @@ fn grow<T: Borrow<Track> + Sync>(library: &[T], plan: &Plan, options: &Options, 
         let played = plan.tracks.iter().chain(&options.avoid).chain(also_avoid).any(|&p| p == i || same_recording(library[p].borrow(), next) || same_song(library[p].borrow(), next));
         !played && steady(next) && liked(i) >= LIKE_FLOOR
     });
-    let long_enough = |step: &Transition| (playing.segments[step.out].start - entered) * rate(playing) >= options.min_play;
+    let long_enough = |step: &Transition| (playing.segments[step.out].start - entered) * rate(playing) >= plays_for(playing, rate(playing), options);
     let good = |step: &Transition| step.score >= options.min_transition;
     steps
         .into_iter()
@@ -207,7 +207,7 @@ pub fn bridge<T: Borrow<Track> + Sync>(library: &[T], first: usize, last: usize,
             let rate = playing.bpm().map_or(1.0, |bpm| fold(bpm / master));
             let step = transitions::pairs(playing, closer, last, &ranking, None)
                 .into_iter()
-                .find(|step| (playing.segments[step.out].start - entered) * rate >= options.min_play && step.score >= options.min_transition)?;
+                .find(|step| (playing.segments[step.out].start - entered) * rate >= plays_for(playing, rate, options) && step.score >= options.min_transition)?;
             plan.seconds += (playing.segments[step.out].start - entered) * rate;
             plan.score += step.score;
             plan.tracks.push(last);
@@ -215,6 +215,17 @@ pub fn bridge<T: Borrow<Track> + Sync>(library: &[T], first: usize, last: usize,
             Some(plan)
         })
         .max_by(|a, b| a.mean_score().total_cmp(&b.mean_score()))
+}
+
+/// The share of itself a track too short for `min_play` plays before it
+/// leaves: two thirds, so a short one is still heard for most of it.
+const SHORT_PLAYS: f64 = 2.0 / 3.0;
+
+/// The set seconds `track`, playing at `rate`, plays before mixing out:
+/// `options.min_play`, or two thirds of it for a track shorter than that,
+/// which would otherwise never leave and end the set on itself.
+fn plays_for(track: &Track, rate: f64, options: &Options) -> f64 {
+    options.min_play.min(track.analysis.seconds * rate * SHORT_PLAYS)
 }
 
 /// Whether a track keeps one tempo, so a set can play it at one rate and
@@ -318,6 +329,29 @@ mod tests {
         let library = crowd();
         let plan = bridge(&library, 0, 5, 1, &Options { min_play: 60.0, ..small() }).expect("a bridge");
         assert!(plan.seconds >= 60.0, "{}", plan.seconds);
-        assert!(bridge(&library, 0, 5, 1, &Options { min_play: 1.0e6, ..small() }).is_none());
+        // Longer than any track: whatever bridge there is leaves each track
+        // after two thirds of it.
+        if let Some(plan) = bridge(&library, 0, 5, 1, &Options { min_play: 1.0e6, ..small() }) {
+            leaves_after_two_thirds(&library, &plan);
+        }
+    }
+
+    /// Every track of `plan` but the last played two thirds of itself
+    /// before mixing out, the test tracks all being at the set's tempo.
+    fn leaves_after_two_thirds(library: &[Track], plan: &Plan) {
+        for (k, step) in plan.transitions.iter().enumerate() {
+            let playing = &library[plan.tracks[k]];
+            let entered = k.checked_sub(1).map_or(0.0, |j| playing.segments[plan.transitions[j].into].start);
+            let played = playing.segments[step.out].start - entered;
+            assert!(played >= playing.analysis.seconds * 2.0 / 3.0 - 1e-9, "track {k} played {played}s of {}s", playing.analysis.seconds);
+        }
+    }
+
+    #[test]
+    fn a_track_too_short_for_min_play_leaves_after_two_thirds_of_it() {
+        let library = crowd();
+        let plan = plan(&library, 0, &Options { seconds: 6.0 * 60.0 * 60.0, min_play: 1.0e6, ..Default::default() }).expect("a set");
+        assert!(plan.tracks.len() >= 2, "it still mixes out: {:?}", plan.tracks);
+        leaves_after_two_thirds(&library, &plan);
     }
 }
