@@ -194,11 +194,13 @@ pub fn same_recording(a: &Track, b: &Track) -> bool {
 /// name; either way with whatever is in brackets set aside, where catalogues
 /// put the edit, the version and their own ids.
 pub fn same_song(a: &Track, b: &Track) -> bool {
-    let (a, b) = (song(a), song(b));
+    let (a, b) = (&a.fingerprint().song, &b.fingerprint().song);
     !a.is_empty() && a == b
 }
 
-fn song(track: &Track) -> String {
+/// The song a track is, as `same_song` compares it: worked out once a track,
+/// kept in its fingerprint, as it is asked of every pair a plan weighs.
+pub(crate) fn song(track: &Track) -> String {
     let name = match &track.origin {
         Some(origin) => format!("{} {}", origin.item.artist, origin.item.title),
         None => track.name(),
@@ -377,11 +379,16 @@ pub fn from_allowed<T: Borrow<Track> + Sync>(
     // Each track's best pair of phrases first, by how alike they sound and
     // how evenly the energy carries over.
     let candidate = |(to, next): (usize, &Track)| -> Option<Transition> {
-        if next.path == playing.path || !allowed(to, next) || same_recording(playing, next) {
+        if next.path == playing.path {
             return None;
         }
         {
+            // The tempo and key first: cheap, and most of a library fails
+            // them, before what is allowed, which compares names.
             let fit = Fit::of(playing, next, bpm, options)?;
+            if !allowed(to, next) || same_recording(playing, next) {
+                return None;
+            }
 
             // Every pair of phrases scored whole, and the best kept: a pair
             // that sounds a touch less alike but keeps two voices apart,
@@ -447,7 +454,9 @@ impl Fit {
             ratio,
             key_steps,
             track_key: key_score(key_steps),
-            tempo: TEMPO * (1.0 - stretch / options.max_stretch),
+            // No stretch allowed: only an exact tempo got here, which fits
+            // fully, rather than 0/0.
+            tempo: if options.max_stretch > 0.0 { TEMPO * (1.0 - stretch / options.max_stretch) } else { TEMPO },
         })
     }
 }
@@ -588,15 +597,47 @@ pub fn fold(mut ratio: f64) -> f64 {
     ratio
 }
 
+/// Lanes summed side by side: a float sum in one chain can't be reordered,
+/// so the compiler can't spread it over vector registers; eight chains can.
+const LANES: usize = 8;
+
+/// The cosine of two embeddings, the dot product and both lengths in one
+/// pass over them, eight lanes at a time: the innermost loop of planning a
+/// set, run for every pair of phrases weighed.
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    (dot / (norm(a) * norm(b)).max(1e-9)) as f64
+    let (mut dot, mut aa, mut bb) = ([0f32; LANES], [0f32; LANES], [0f32; LANES]);
+    let (a_chunks, b_chunks) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let (a_rest, b_rest) = (a_chunks.remainder(), b_chunks.remainder());
+    for (x, y) in a_chunks.zip(b_chunks) {
+        for lane in 0..LANES {
+            dot[lane] += x[lane] * y[lane];
+            aa[lane] += x[lane] * x[lane];
+            bb[lane] += y[lane] * y[lane];
+        }
+    }
+    let (mut dot, mut aa, mut bb) = (dot.iter().sum::<f32>(), aa.iter().sum::<f32>(), bb.iter().sum::<f32>());
+    for (x, y) in a_rest.iter().zip(b_rest) {
+        dot += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    (dot / (aa.sqrt() * bb.sqrt()).max(1e-9)) as f64
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_cosine_is_the_same_in_eight_lanes() {
+        let a: Vec<f32> = (0..515).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let b: Vec<f32> = (0..515).map(|i| ((i * 53 % 89) as f32 - 44.0) / 44.0).collect();
+        let dot: f64 = a.iter().zip(&b).map(|(x, y)| (*x as f64) * (*y as f64)).sum();
+        let norm = |v: &[f32]| v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+        assert!((cosine(&a, &b) - dot / (norm(&a) * norm(&b))).abs() < 1e-5);
+        assert_eq!(cosine(&[0.0; 9], &[1.0; 9]), 0.0);
+    }
+
     use crate::segments::Segment;
     use crate::{Analysis, Grid};
 

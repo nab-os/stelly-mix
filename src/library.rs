@@ -51,6 +51,8 @@ pub struct Track {
 #[derive(Debug, Clone)]
 pub struct Fingerprint {
     pub name: String,
+    /// The song it is, whatever the edit: see `transitions::same_song`.
+    pub song: String,
     pub seconds: f64,
     /// The phrases' embeddings averaged and normalised.
     pub sound: Vec<f32>,
@@ -81,6 +83,7 @@ impl Track {
             let norm = sound.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
             sound.iter_mut().for_each(|v| *v /= norm);
             Fingerprint {
+                song: crate::transitions::song(self),
                 name: name.trim_start_matches(|c: char| c.is_ascii_digit()).to_string(),
                 seconds: self.analysis.seconds,
                 sound,
