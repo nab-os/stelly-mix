@@ -43,6 +43,11 @@ pub struct Options {
     /// in stretches is. `None` measures it over `library`, which is most of
     /// a short plan's time.
     pub sound: Option<transitions::SoundScale>,
+    /// The tempo the plan plays at, every track stretched to it: that of the
+    /// run it carries on, when it is one stretch of a longer one, which is
+    /// rendered at its first track's tempo. `None` plays at the first
+    /// track's own.
+    pub tempo: Option<f64>,
 }
 
 
@@ -70,6 +75,7 @@ impl Default for Options {
             min_transition: MIN_TRANSITION,
             avoid: Vec::new(),
             sound: None,
+            tempo: None,
         }
     }
 }
@@ -95,7 +101,7 @@ impl Plan {
 /// The best set from `library[first]` that reaches `options.seconds`, or the
 /// longest one there is if the library runs out first.
 pub fn plan<T: Borrow<Track> + Sync>(library: &[T], first: usize, options: &Options) -> Option<Plan> {
-    let master = library[first].borrow().bpm()?;
+    let master = options.tempo.filter(|bpm| bpm.is_finite() && *bpm > 0.0).or_else(|| library[first].borrow().bpm())?;
     let ranking = transitions::Options {
         max_stretch: options.max_stretch,
         tempo: Some(master),
@@ -195,7 +201,7 @@ pub fn bridge<T: Borrow<Track> + Sync>(library: &[T], first: usize, last: usize,
     if first == last {
         return None;
     }
-    let master = library[first].borrow().bpm()?;
+    let master = options.tempo.filter(|bpm| bpm.is_finite() && *bpm > 0.0).or_else(|| library[first].borrow().bpm())?;
     let ranking = transitions::Options {
         max_stretch: options.max_stretch,
         tempo: Some(master),
@@ -329,6 +335,22 @@ mod tests {
         assert_eq!(a.tracks, b.tracks);
         let (a, b) = (bridge(&library, 0, 5, 2, &small()).expect("a bridge"), bridge(&library, 0, 5, 2, &Options { sound: Some(measured), ..small() }).expect("a bridge"));
         assert_eq!(a.tracks, b.tracks);
+    }
+
+    /// A bridge carrying on a run plays at the run's tempo: a closer within
+    /// reach of its first track but not of the run is not reached.
+    #[test]
+    fn a_bridge_plays_at_the_tempo_given() {
+        let mut library = crowd();
+        let at = |track: &mut Track, bpm: f64| track.analysis.grid.as_mut().expect("a grid").bpm = bpm;
+        for track in &mut library {
+            at(track, 120.0);
+        }
+        at(&mut library[5], 127.0);
+        assert!(bridge(&library, 0, 5, 2, &small()).is_some(), "5.8% off its first track: reached");
+        assert!(bridge(&library, 0, 5, 2, &Options { tempo: Some(115.0), ..small() }).is_none(), "10.4% off the run: not");
+        let plan = plan(&library, 0, &Options { tempo: Some(115.0), ..small() }).expect("a set");
+        assert!(!plan.tracks.contains(&5));
     }
 
     #[test]
