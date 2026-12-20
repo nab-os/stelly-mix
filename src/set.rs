@@ -8,6 +8,7 @@
 //! carried forward, each grown by its best few next steps, and the set with
 //! the best average transition wins.
 
+use std::collections::HashSet;
 use crate::library::Track;
 use crate::transitions::{self, fold, same_recording, same_song, Transition};
 use std::borrow::Borrow;
@@ -111,7 +112,7 @@ pub fn plan<T: Borrow<Track> + Sync>(library: &[T], first: usize, options: &Opti
     while !beam.is_empty() {
         let mut grown = Vec::new();
         for plan in &beam {
-            let steps = grow(library, plan, options, &ranking, master, &[]);
+            let steps = grow(library, plan, options, &ranking, master, &[], None);
             if steps.is_empty() {
                 finished.push(plan.clone());
             }
@@ -145,7 +146,15 @@ pub fn plan<T: Borrow<Track> + Sync>(library: &[T], first: usize, options: &Opti
 /// `plan` grown by each of its best few next steps: tracks not already in it
 /// or in `options.avoid` or `also_avoid`, nor another edit of one of those,
 /// played long enough before leaving and moved to well enough.
-fn grow<T: Borrow<Track> + Sync>(library: &[T], plan: &Plan, options: &Options, ranking: &transitions::Options, master: f64, also_avoid: &[usize]) -> Vec<Plan> {
+fn grow<T: Borrow<Track> + Sync>(
+    library: &[T],
+    plan: &Plan,
+    options: &Options,
+    ranking: &transitions::Options,
+    master: f64,
+    also_avoid: &[usize],
+    only: Option<&HashSet<usize>>,
+) -> Vec<Plan> {
     let rate = |track: &Track| track.bpm().map_or(1.0, |bpm| fold(bpm / master));
     let last = *plan.tracks.last().expect("a plan has a first track");
     let playing = library[last].borrow();
@@ -155,7 +164,7 @@ fn grow<T: Borrow<Track> + Sync>(library: &[T], plan: &Plan, options: &Options, 
     let steps = transitions::from_allowed(playing, library, ranking, |i, next| {
         // Nor another edit of a song already in it.
         let played = plan.tracks.iter().chain(&options.avoid).chain(also_avoid).any(|&p| p == i || same_recording(library[p].borrow(), next) || same_song(library[p].borrow(), next));
-        !played && steady(next) && liked(i) >= LIKE_FLOOR
+        only.is_none_or(|only| only.contains(&i)) && !played && steady(next) && liked(i) >= LIKE_FLOOR
     });
     let long_enough = |step: &Transition| (playing.segments[step.out].start - entered) * rate(playing) >= plays_for(playing, rate(playing), options);
     let good = |step: &Transition| step.score >= options.min_transition;
@@ -192,20 +201,40 @@ pub fn bridge<T: Borrow<Track> + Sync>(library: &[T], first: usize, last: usize,
         tempo: Some(master),
         sound: options.sound.unwrap_or_else(|| transitions::SoundScale::of(library)),
     };
+    let closer = library[last].borrow();
+    // The tracks that mix into `last` at all: the run's last middle track is
+    // one of them. Looked for first, so a run into a track nothing mixes
+    // into is given up at once, and the beam's last step keeps to them
+    // rather than growing blind and finding at the end that none arrive.
+    let arrive = |i: usize| {
+        i != first
+            && i != last
+            && steady(library[i].borrow())
+            && transitions::pairs(library[i].borrow(), closer, last, &ranking, None).iter().any(|step| step.score >= options.min_transition)
+    };
+    let into_last: HashSet<usize> = if between == 0 {
+        HashSet::new()
+    } else {
+        let found: HashSet<usize> = (0..library.len()).filter(|&i| arrive(i)).collect();
+        if found.is_empty() {
+            return None;
+        }
+        found
+    };
     let mut beam = vec![Plan {
         tracks: vec![first],
         transitions: Vec::new(),
         seconds: 0.0,
         score: 0.0,
     }];
-    for _ in 0..between {
-        let mut grown: Vec<Plan> = beam.iter().flat_map(|plan| grow(library, plan, options, &ranking, master, &[last])).collect();
+    for step in 0..between {
+        let only = (step + 1 == between).then_some(&into_last);
+        let mut grown: Vec<Plan> = beam.iter().flat_map(|plan| grow(library, plan, options, &ranking, master, &[last], only)).collect();
         grown.sort_by(|a, b| b.mean_score().total_cmp(&a.mean_score()));
         grown.truncate(options.beam);
         beam = grown;
     }
 
-    let closer = library[last].borrow();
     beam.into_iter()
         .filter_map(|mut plan| {
             let playing = library[*plan.tracks.last().expect("a plan has a first track")].borrow();
