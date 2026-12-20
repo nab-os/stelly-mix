@@ -38,31 +38,62 @@ pub struct Segment {
 /// 512 dimensions where JSON numbers took 6–7KB, and a cosine unchanged to
 /// the fourth decimal. Entries written before read as the numbers they hold.
 pub mod compact {
+    //! An embedding as 16-bit floats: base64 text in JSON, raw bytes in a
+    //! binary format such as CBOR, where text would be a third bigger and
+    //! decoded again. Read back from either, or from a list of numbers.
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
 
     pub fn serialize<S: Serializer>(embedding: &[f32], serializer: S) -> Result<S::Ok, S::Error> {
         let bytes: Vec<u8> = embedding.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect();
-        serializer.serialize_str(&STANDARD.encode(bytes))
+        if serializer.is_human_readable() {
+            serializer.serialize_str(&STANDARD.encode(bytes))
+        } else {
+            serializer.serialize_bytes(&bytes)
+        }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<f32>, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Stored {
-            Compact(String),
-            Numbers(Vec<f32>),
+        if deserializer.is_human_readable() {
+            deserializer.deserialize_any(Embedding)
+        } else {
+            deserializer.deserialize_byte_buf(Embedding)
         }
-        match Stored::deserialize(deserializer)? {
-            Stored::Numbers(numbers) => Ok(numbers),
-            Stored::Compact(text) => {
-                let bytes = STANDARD.decode(text).map_err(serde::de::Error::custom)?;
-                if bytes.len() % 2 != 0 {
-                    return Err(serde::de::Error::custom("an embedding of half a float"));
-                }
-                Ok(bytes.chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect())
+    }
+
+    fn halves<E: de::Error>(bytes: &[u8]) -> Result<Vec<f32>, E> {
+        if bytes.len() % 2 != 0 {
+            return Err(E::custom("an embedding of half a float"));
+        }
+        Ok(bytes.chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect())
+    }
+
+    struct Embedding;
+
+    impl<'de> Visitor<'de> for Embedding {
+        type Value = Vec<f32>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("an embedding: base64 16-bit floats, their bytes, or numbers")
+        }
+
+        fn visit_str<E: de::Error>(self, text: &str) -> Result<Vec<f32>, E> {
+            halves(&STANDARD.decode(text).map_err(E::custom)?)
+        }
+
+        fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Vec<f32>, E> {
+            halves(bytes)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<f32>, A::Error> {
+            let mut numbers = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(n) = seq.next_element::<f32>()? {
+                numbers.push(n);
             }
+            Ok(numbers)
         }
     }
 }
