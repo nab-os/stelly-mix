@@ -44,6 +44,22 @@ pub struct Track {
     /// What tells one recording from another, worked out once when asked.
     #[serde(skip)]
     pub fingerprint: std::sync::OnceLock<Fingerprint>,
+    /// The phrases it can be mixed out of and into, and how long each one's
+    /// embedding is: worked out once when asked, as every plan asks them of
+    /// each candidate it weighs.
+    #[serde(skip)]
+    pub phrases: std::sync::OnceLock<Phrases>,
+}
+
+/// See `Track::phrases`.
+#[derive(Debug, Clone)]
+pub struct Phrases {
+    /// Its second half's phrases, to mix out of.
+    pub exits: Vec<usize>,
+    /// Its first half's phrases on a bar, to mix into.
+    pub entries: Vec<usize>,
+    /// Each phrase's embedding's length.
+    pub norms: Vec<f32>,
 }
 
 /// What `transitions::same_recording` compares: a name with track numbers
@@ -69,6 +85,14 @@ impl Track {
 
     pub fn bpm(&self) -> Option<f64> {
         self.analysis.grid.as_ref().map(|g| g.bpm)
+    }
+
+    pub fn phrases(&self) -> &Phrases {
+        self.phrases.get_or_init(|| Phrases {
+            exits: crate::transitions::half(self, false),
+            entries: crate::transitions::entries(self),
+            norms: self.segments.iter().map(|segment| segment.embedding.iter().map(|v| v * v).sum::<f32>().sqrt()).collect(),
+        })
     }
 
     pub fn fingerprint(&self) -> &Fingerprint {
@@ -331,6 +355,7 @@ fn index_pcm(pcm: &stelly_audio::decode::Pcm, path: PathBuf, options: &Options, 
         segments,
         vocals: None,
         fingerprint: Default::default(),
+        phrases: Default::default(),
     })
 }
 

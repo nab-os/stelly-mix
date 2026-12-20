@@ -258,11 +258,8 @@ fn one_per_recording<T: Borrow<Track>>(transitions: Vec<Transition>, others: &[T
 /// The closest any phrase late in `playing` comes to one early in `next`,
 /// if `next` has a phrase to come in on.
 fn best_sound(playing: &Track, next: &Track) -> Option<f64> {
-    let ins = entries(next);
-    half(playing, false)
-        .iter()
-        .flat_map(|&out| ins.iter().map(move |&into| cosine(&playing.segments[out].embedding, &next.segments[into].embedding)))
-        .max_by(f64::total_cmp)
+    let (outs, ins) = (playing.phrases(), next.phrases());
+    outs.exits.iter().flat_map(|&out| ins.entries.iter().map(move |&into| phrase_cosine(playing, out, next, into))).max_by(f64::total_cmp)
 }
 
 /// How a transition hands over, when it is not left to the render's settings.
@@ -373,7 +370,7 @@ pub fn from_allowed<T: Borrow<Track> + Sync>(
     let Some(bpm) = options.tempo.or(playing.bpm()).filter(|b| b.is_finite() && *b > 0.0) else {
         return Vec::new();
     };
-    let outs = half(playing, false);
+    let outs = &playing.phrases().exits;
     let floor = options.sound.floor();
 
     // Each track's best pair of phrases first, by how alike they sound and
@@ -394,7 +391,7 @@ pub fn from_allowed<T: Borrow<Track> + Sync>(
             // that sounds a touch less alike but keeps two voices apart,
             // whose phrases share a key, or that lands a drop, is the better
             // mix.
-            let ins = entries(next);
+            let ins = &next.phrases().entries;
             outs.iter()
                 .flat_map(|&out| ins.iter().map(move |&into| (out, into)))
                 .map(|(out, into)| score_pair(playing, next, to, out, into, &fit, options))
@@ -465,7 +462,7 @@ impl Fit {
 /// through this, so a pair never scores differently in the two.
 fn score_pair(playing: &Track, next: &Track, to: usize, out: usize, into: usize, fit: &Fit, options: &Options) -> Transition {
     let (a, b) = (&playing.segments[out], &next.segments[into]);
-    let sound = cosine(&a.embedding, &b.embedding);
+    let sound = phrase_cosine(playing, out, next, into);
     let energy = a.loudness.zip(b.loudness).map(|(a, b)| b - a);
     let energy_score = energy.map_or(0.5, |e| 1.0 - (e.abs() / ENERGY_RANGE).min(1.0));
     let phrase_key = match (&a.key, &b.key) {
@@ -516,10 +513,10 @@ pub fn pairs(playing: &Track, next: &Track, to: usize, options: &Options, out_af
     };
     let outs: Vec<usize> = match out_after {
         Some(after) => (0..playing.segments.len()).filter(|&i| playing.segments[i].start >= after).collect(),
-        None => half(playing, false),
+        None => playing.phrases().exits.clone(),
     };
     let floor = options.sound.floor();
-    let ins = entries(next);
+    let ins = &next.phrases().entries;
     let mut ways: Vec<Transition> = outs
         .iter()
         .flat_map(|&out| ins.iter().map(move |&into| (out, into)))
@@ -547,7 +544,7 @@ fn key_score(steps: Option<u32>) -> f64 {
 /// The segments a track can be mixed into: those in its first half that
 /// start on a downbeat, so the bars of the two tracks line up. A lead-in
 /// from the first beat that is not a bar's first is left out.
-fn entries(track: &Track) -> Vec<usize> {
+pub(crate) fn entries(track: &Track) -> Vec<usize> {
     let downbeats = &track.analysis.downbeats;
     let on_bar = |i: &usize| {
         let start = track.segments[*i].start;
@@ -565,7 +562,7 @@ fn entries(track: &Track) -> Vec<usize> {
 
 /// Segment indices in a track's first half, or its second. A track too short
 /// to have both gets all of them.
-fn half(track: &Track, first: bool) -> Vec<usize> {
+pub(crate) fn half(track: &Track, first: bool) -> Vec<usize> {
     let middle = track.analysis.seconds / 2.0;
     let picked: Vec<usize> = track
         .segments
@@ -597,13 +594,35 @@ pub fn fold(mut ratio: f64) -> f64 {
     ratio
 }
 
+/// The cosine of phrase `out` of `playing` and `into` of `next`, their
+/// lengths kept with the tracks: only the dot product is worked out here.
+fn phrase_cosine(playing: &Track, out: usize, next: &Track, into: usize) -> f64 {
+    let (na, nb) = (playing.phrases().norms[out], next.phrases().norms[into]);
+    (dot_lanes(&playing.segments[out].embedding, &next.segments[into].embedding) / (na * nb).max(1e-9)) as f64
+}
+
+/// The dot product in `LANES` lanes: the innermost loop of planning a set,
+/// run for every pair of phrases weighed.
+fn dot_lanes(a: &[f32], b: &[f32]) -> f32 {
+    let mut lanes = [0f32; LANES];
+    let (a_chunks, b_chunks) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let (a_rest, b_rest) = (a_chunks.remainder(), b_chunks.remainder());
+    for (x, y) in a_chunks.zip(b_chunks) {
+        for lane in 0..LANES {
+            lanes[lane] += x[lane] * y[lane];
+        }
+    }
+    lanes.iter().sum::<f32>() + a_rest.iter().zip(b_rest).map(|(x, y)| x * y).sum::<f32>()
+}
+
 /// Lanes summed side by side: a float sum in one chain can't be reordered,
 /// so the compiler can't spread it over vector registers; eight chains can.
 const LANES: usize = 8;
 
 /// The cosine of two embeddings, the dot product and both lengths in one
-/// pass over them, eight lanes at a time: the innermost loop of planning a
-/// set, run for every pair of phrases weighed.
+/// pass over them, eight lanes at a time: what `phrase_cosine` works out
+/// with the lengths kept, checked against it.
+#[cfg(test)]
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
     let (mut dot, mut aa, mut bb) = ([0f32; LANES], [0f32; LANES], [0f32; LANES]);
     let (a_chunks, b_chunks) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
@@ -636,6 +655,8 @@ pub(crate) mod tests {
         let norm = |v: &[f32]| v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
         assert!((cosine(&a, &b) - dot / (norm(&a) * norm(&b))).abs() < 1e-5);
         assert_eq!(cosine(&[0.0; 9], &[1.0; 9]), 0.0);
+        let lanes = dot_lanes(&a, &b) as f64 / (norm(&a) * norm(&b));
+        assert!((lanes - dot / (norm(&a) * norm(&b))).abs() < 1e-5);
     }
 
     use crate::segments::Segment;
@@ -682,6 +703,7 @@ pub(crate) mod tests {
             origin: None,
             vocals: None,
             fingerprint: Default::default(),
+            phrases: Default::default(),
             analysis: Analysis {
                 seconds,
                 grid: Some(Grid { bpm: 120.0, first_beat: 0.0, rms_ms: 0.0, on_grid: 1.0, steady: true }),
