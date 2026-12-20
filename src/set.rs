@@ -37,6 +37,11 @@ pub struct Options {
     /// Tracks the plan may not use, by their place in the library: what a
     /// set already holds before the part being planned again.
     pub avoid: Vec<usize>,
+    /// How alike two tracks' sounds usually are, measured already: the
+    /// library's when it is a part of one measured once, as a night planned
+    /// in stretches is. `None` measures it over `library`, which is most of
+    /// a short plan's time.
+    pub sound: Option<transitions::SoundScale>,
 }
 
 
@@ -63,6 +68,7 @@ impl Default for Options {
             like: None,
             min_transition: MIN_TRANSITION,
             avoid: Vec::new(),
+            sound: None,
         }
     }
 }
@@ -92,7 +98,7 @@ pub fn plan<T: Borrow<Track> + Sync>(library: &[T], first: usize, options: &Opti
     let ranking = transitions::Options {
         max_stretch: options.max_stretch,
         tempo: Some(master),
-        sound: transitions::SoundScale::of(library),
+        sound: options.sound.unwrap_or_else(|| transitions::SoundScale::of(library)),
     };
 
     let mut beam = vec![Plan {
@@ -184,7 +190,7 @@ pub fn bridge<T: Borrow<Track> + Sync>(library: &[T], first: usize, last: usize,
     let ranking = transitions::Options {
         max_stretch: options.max_stretch,
         tempo: Some(master),
-        sound: transitions::SoundScale::of(library),
+        sound: options.sound.unwrap_or_else(|| transitions::SoundScale::of(library)),
     };
     let mut beam = vec![Plan {
         tracks: vec![first],
@@ -280,6 +286,20 @@ mod tests {
             .iter()
             .map(|name| track(name, &phrases, false))
             .collect()
+    }
+
+    #[test]
+    fn a_scale_given_plans_as_the_one_measured() {
+        // A night planned in stretches measures the library's scale once and
+        // hands it to each; the plan is the same as with it measured here.
+        let library = crowd();
+        let measured = transitions::SoundScale::of(&library);
+        let long = Options { seconds: 20.0 * 60.0, ..small() };
+        let given = Options { sound: Some(measured), ..long.clone() };
+        let (a, b) = (plan(&library, 0, &long).expect("a set"), plan(&library, 0, &given).expect("a set"));
+        assert_eq!(a.tracks, b.tracks);
+        let (a, b) = (bridge(&library, 0, 5, 2, &small()).expect("a bridge"), bridge(&library, 0, 5, 2, &Options { sound: Some(measured), ..small() }).expect("a bridge"));
+        assert_eq!(a.tracks, b.tracks);
     }
 
     #[test]

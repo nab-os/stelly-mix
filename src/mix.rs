@@ -117,6 +117,8 @@ impl Mix {
             beam: request.beam.max(1),
             like,
             min_transition: request.min_transition,
+            // The library's own, measured when it was made.
+            sound: Some(self.scale),
             ..Default::default()
         };
         let plan = crate::set::plan(&self.tracks, start, &options).context("the first track has no tempo")?;
