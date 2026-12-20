@@ -236,23 +236,32 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
 /// `transitions` with one per recording, best first kept: copies are looked
 /// for only among what is about as long, so a long list costs no more than
 /// its length.
-fn one_per_recording<T: Borrow<Track>>(transitions: Vec<Transition>, others: &[T]) -> Vec<Transition> {
-    let mut kept: Vec<Transition> = Vec::with_capacity(transitions.len());
+///
+/// Of those, only the first `limit` that `keep` takes: the copies are still
+/// told apart among all of the list above them, so they are the same ones.
+fn one_per_recording<T: Borrow<Track>>(transitions: Vec<Transition>, others: &[T], keep: impl Fn(&Transition) -> bool, limit: usize) -> Vec<Transition> {
+    let mut out: Vec<Transition> = Vec::new();
+    // Every recording met so far, kept or not, by its length.
     let mut by_length: std::collections::HashMap<i64, Vec<usize>> = std::collections::HashMap::new();
     for transition in transitions {
+        if out.len() >= limit {
+            break;
+        }
         let track = others[transition.to].borrow();
         let second = track.analysis.seconds.round() as i64;
         let reach = SAME_LENGTH.ceil() as i64 + 1;
         let copy = (second - reach..=second + reach)
             .filter_map(|s| by_length.get(&s))
             .flatten()
-            .any(|&k| same_recording(others[kept[k].to].borrow(), track));
+            .any(|&k| same_recording(others[k].borrow(), track));
         if !copy {
-            by_length.entry(second).or_default().push(kept.len());
-            kept.push(transition);
+            by_length.entry(second).or_default().push(transition.to);
+            if keep(&transition) {
+                out.push(transition);
+            }
         }
     }
-    kept
+    out
 }
 
 /// The closest any phrase late in `playing` comes to one early in `next`,
@@ -367,6 +376,21 @@ pub fn from_allowed<T: Borrow<Track> + Sync>(
     options: &Options,
     allowed: impl Fn(usize, &Track) -> bool + Sync,
 ) -> Vec<Transition> {
+    from_allowed_kept(playing, others, options, allowed, |_| true, usize::MAX)
+}
+
+/// `from_allowed`, of which only the first `limit` that `keep` takes are
+/// wanted, in order: the copies of a recording are told apart only as far
+/// down the list as that, the same ones `from_allowed` would keep, rather
+/// than all the way, which compares each with every track as long.
+pub fn from_allowed_kept<T: Borrow<Track> + Sync>(
+    playing: &Track,
+    others: &[T],
+    options: &Options,
+    allowed: impl Fn(usize, &Track) -> bool + Sync,
+    keep: impl Fn(&Transition) -> bool,
+    limit: usize,
+) -> Vec<Transition> {
     let Some(bpm) = options.tempo.or(playing.bpm()).filter(|b| b.is_finite() && *b > 0.0) else {
         return Vec::new();
     };
@@ -422,7 +446,7 @@ pub fn from_allowed<T: Borrow<Track> + Sync>(
 
     best.sort_by(|a, b| b.score.total_cmp(&a.score));
     // One way into each recording: the best of its copies.
-    one_per_recording(best, others)
+    one_per_recording(best, others, keep, limit)
 }
 
 /// What two tracks share whatever phrases are mixed: the tempo ratio, the key

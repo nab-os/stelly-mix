@@ -167,18 +167,15 @@ fn grow<T: Borrow<Track> + Sync>(
     // Where the playing track came in, in its own seconds.
     let entered = plan.transitions.last().map_or(0.0, |t| playing.segments[t.into].start);
     let liked = |i: usize| options.like.as_ref().map_or(1.0, |like| like[i]);
-    let steps = transitions::from_allowed(playing, library, ranking, |i, next| {
+    let long_enough = |step: &Transition| (playing.segments[step.out].start - entered) * rate(playing) >= plays_for(playing, rate(playing), options);
+    let good = |step: &Transition| step.score >= options.min_transition;
+    let steps = transitions::from_allowed_kept(playing, library, ranking, |i, next| {
         // Nor another edit of a song already in it.
         let played = plan.tracks.iter().chain(&options.avoid).chain(also_avoid).any(|&p| p == i || same_recording(library[p].borrow(), next) || same_song(library[p].borrow(), next));
         only.is_none_or(|only| only.contains(&i)) && !played && steady(next) && liked(i) >= LIKE_FLOOR
-    });
-    let long_enough = |step: &Transition| (playing.segments[step.out].start - entered) * rate(playing) >= plays_for(playing, rate(playing), options);
-    let good = |step: &Transition| step.score >= options.min_transition;
+    }, |step| long_enough(step) && good(step), options.branch);
     steps
         .into_iter()
-        .filter(long_enough)
-        .filter(good)
-        .take(options.branch)
         .map(|step| {
             let leaves = playing.segments[step.out].start;
             let mut next = plan.clone();
