@@ -373,9 +373,9 @@ mod tests {
         assert_eq!(pairs.len(), held, "nothing worked out again");
         assert_eq!(bridge(&library, 0, 5, 2, &small()).map(|p| p.tracks), bridge(&library, 0, 5, 2, &Options { pairs: Some(pairs.clone()), ..small() }).map(|p| p.tracks));
         // Past what it may hold, it starts again rather than growing.
-        let small_cache = std::sync::Arc::new(transitions::PairCache::new(3));
+        let small_cache = std::sync::Arc::new(transitions::PairCache::new(40));
         plan(&library, 0, &Options { pairs: Some(small_cache.clone()), ..long }).expect("a set");
-        assert!(small_cache.len() <= 3);
+        assert!(small_cache.len() < 40 + 64, "at most one pair's sounds past it: {}", small_cache.len());
     }
 
     #[test]

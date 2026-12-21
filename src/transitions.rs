@@ -100,7 +100,7 @@ const PAIR_SHARDS: usize = 64;
 ///
 /// Tracks are told apart by where they are, so a cache is for one library's
 /// tracks, which stay put while it is in use: a new library wants a new one.
-/// Past `most` pairs it starts again empty.
+/// Past `most` sounds held, a few each pair, it starts again empty.
 pub struct PairCache {
     shards: Vec<std::sync::Mutex<PairShard>>,
     held: std::sync::atomic::AtomicUsize,
@@ -125,7 +125,7 @@ impl PairCache {
         }
     }
 
-    /// How many pairs it holds.
+    /// How many sounds it holds, over all its pairs.
     pub fn len(&self) -> usize {
         self.held.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -138,17 +138,20 @@ impl PairCache {
     /// exit: see `Phrases`.
     fn sounds(&self, playing: &Track, next: &Track) -> std::sync::Arc<[f32]> {
         let key = (playing as *const Track as usize, next as *const Track as usize);
-        let shard = &self.shards[(key.0.wrapping_mul(31) ^ key.1).wrapping_mul(0x9E37_79B9) % PAIR_SHARDS];
+        // Mixed from the addresses' higher bits, the lowest being the same
+        // for every track, and the shard taken from the top of the mix.
+        let mixed = ((key.0 as u64 >> 4) ^ (key.1 as u64 >> 4).rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let shard = &self.shards[(mixed >> 58) as usize % PAIR_SHARDS];
         if let Some(found) = shard.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return found.clone();
         }
         let (outs, ins) = (&playing.phrases().exits, &next.phrases().entries);
         let sounds: std::sync::Arc<[f32]> = outs.iter().flat_map(|&out| ins.iter().map(move |&into| phrase_cosine(playing, out, next, into) as f32)).collect();
-        if self.held.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.most {
+        if self.held.fetch_add(sounds.len(), std::sync::atomic::Ordering::Relaxed) >= self.most {
             for shard in &self.shards {
                 shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
-            self.held.store(1, std::sync::atomic::Ordering::Relaxed);
+            self.held.store(sounds.len(), std::sync::atomic::Ordering::Relaxed);
         }
         shard.lock().unwrap_or_else(|e| e.into_inner()).insert(key, sounds.clone());
         sounds
@@ -757,6 +760,21 @@ pub(crate) mod tests {
         let mut longer = one.clone();
         longer.analysis.seconds *= 1.5;
         assert_ne!(longer.phrases().exits, exits);
+    }
+
+    /// The pairs spread over every shard, not a few: tracks sit at
+    /// addresses alike in their lowest bits.
+    #[test]
+    fn pairs_spread_over_the_shards() {
+        let library: Vec<Track> = (0..40).map(|i| track(&format!("Artist - {i}"), &[0, 1, 2, 3], false)).collect();
+        let cache = PairCache::new(usize::MAX);
+        for a in &library {
+            for b in &library {
+                cache.sounds(a, b);
+            }
+        }
+        let used = cache.shards.iter().filter(|shard| !shard.lock().unwrap().is_empty()).count();
+        assert!(used > PAIR_SHARDS * 3 / 4, "{used} of {PAIR_SHARDS} shards");
     }
 
     #[test]
