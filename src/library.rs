@@ -44,6 +44,40 @@ pub struct Track {
     /// What tells one recording from another, worked out once when asked.
     #[serde(skip)]
     pub fingerprint: std::sync::OnceLock<Fingerprint>,
+    /// The phrases it can be mixed out of and into, and how long each one's
+    /// embedding is: worked out once when asked, as every plan asks them of
+    /// each candidate it weighs.
+    #[serde(skip)]
+    pub phrases: Forgotten<Phrases>,
+}
+
+/// A value worked out from a track once and kept with it, which a copy of
+/// the track does not keep: a copy is often made to be changed, as the
+/// mixer does a track's length to choose among other phrases.
+#[derive(Debug)]
+pub struct Forgotten<T>(std::sync::OnceLock<T>);
+
+impl<T> Default for Forgotten<T> {
+    fn default() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+}
+
+impl<T> Clone for Forgotten<T> {
+    fn clone(&self) -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+}
+
+/// See `Track::phrases`.
+#[derive(Debug, Clone)]
+pub struct Phrases {
+    /// Its second half's phrases, to mix out of.
+    pub exits: Vec<usize>,
+    /// Its first half's phrases on a bar, to mix into.
+    pub entries: Vec<usize>,
+    /// Each phrase's embedding's length.
+    pub norms: Vec<f32>,
 }
 
 /// What `transitions::same_recording` compares: a name with track numbers
@@ -51,6 +85,8 @@ pub struct Track {
 #[derive(Debug, Clone)]
 pub struct Fingerprint {
     pub name: String,
+    /// The song it is, whatever the edit: see `transitions::same_song`.
+    pub song: String,
     pub seconds: f64,
     /// The phrases' embeddings averaged and normalised.
     pub sound: Vec<f32>,
@@ -69,6 +105,14 @@ impl Track {
         self.analysis.grid.as_ref().map(|g| g.bpm)
     }
 
+    pub fn phrases(&self) -> &Phrases {
+        self.phrases.0.get_or_init(|| Phrases {
+            exits: crate::transitions::half(self, false),
+            entries: crate::transitions::entries(self),
+            norms: self.segments.iter().map(|segment| segment.embedding.iter().map(|v| v * v).sum::<f32>().sqrt()).collect(),
+        })
+    }
+
     pub fn fingerprint(&self) -> &Fingerprint {
         self.fingerprint.get_or_init(|| {
             let name: String = self.name().to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
@@ -81,6 +125,7 @@ impl Track {
             let norm = sound.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-9);
             sound.iter_mut().for_each(|v| *v /= norm);
             Fingerprint {
+                song: crate::transitions::song(self),
                 name: name.trim_start_matches(|c: char| c.is_ascii_digit()).to_string(),
                 seconds: self.analysis.seconds,
                 sound,
@@ -328,6 +373,7 @@ fn index_pcm(pcm: &stelly_audio::decode::Pcm, path: PathBuf, options: &Options, 
         segments,
         vocals: None,
         fingerprint: Default::default(),
+        phrases: Default::default(),
     })
 }
 

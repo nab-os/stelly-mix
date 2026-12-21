@@ -71,6 +71,9 @@ pub struct Options {
     /// What a best pair's sound is scored against; `SoundScale::of` the
     /// library, ideally.
     pub sound: SoundScale,
+    /// Where the sounds of the pairs of tracks weighed are kept, from one
+    /// plan to the next; none works each out every time.
+    pub pairs: Option<std::sync::Arc<PairCache>>,
 }
 
 impl Default for Options {
@@ -79,7 +82,79 @@ impl Default for Options {
             max_stretch: 0.06,
             tempo: None,
             sound: SoundScale::default(),
+            pairs: None,
         }
+    }
+}
+
+/// How many shards a `PairCache` splits its pairs among, so the threads
+/// weighing a library at once seldom wait on each other.
+const PAIR_SHARDS: usize = 64;
+
+/// The sound of every pair of phrases two tracks would be mixed through —
+/// out of one's second half, into the other's first — kept for the next
+/// plan that weighs the same two: the costly part of weighing a pair, and
+/// the same whatever the tempo or the scale it is scored at. A night is
+/// planned in many stretches over mostly the same tracks, and planned again
+/// over many of them.
+///
+/// Tracks are told apart by where they are, so a cache is for one library's
+/// tracks, which stay put while it is in use: a new library wants a new one.
+/// Past `most` sounds held, a few each pair, it starts again empty.
+pub struct PairCache {
+    shards: Vec<std::sync::Mutex<PairShard>>,
+    held: std::sync::atomic::AtomicUsize,
+    most: usize,
+}
+
+/// Each pair's sounds by where its two tracks are: see `PairCache`.
+type PairShard = std::collections::HashMap<(usize, usize), std::sync::Arc<[f32]>>;
+
+impl std::fmt::Debug for PairCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "PairCache({} pairs)", self.held.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl PairCache {
+    pub fn new(most: usize) -> Self {
+        Self {
+            shards: (0..PAIR_SHARDS).map(|_| Default::default()).collect(),
+            held: Default::default(),
+            most,
+        }
+    }
+
+    /// How many sounds it holds, over all its pairs.
+    pub fn len(&self) -> usize {
+        self.held.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The sounds of `playing`'s exits against `next`'s entries, exit by
+    /// exit: see `Phrases`.
+    fn sounds(&self, playing: &Track, next: &Track) -> std::sync::Arc<[f32]> {
+        let key = (playing as *const Track as usize, next as *const Track as usize);
+        // Mixed from the addresses' higher bits, the lowest being the same
+        // for every track, and the shard taken from the top of the mix.
+        let mixed = ((key.0 as u64 >> 4) ^ (key.1 as u64 >> 4).rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let shard = &self.shards[(mixed >> 58) as usize % PAIR_SHARDS];
+        if let Some(found) = shard.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return found.clone();
+        }
+        let (outs, ins) = (&playing.phrases().exits, &next.phrases().entries);
+        let sounds: std::sync::Arc<[f32]> = outs.iter().flat_map(|&out| ins.iter().map(move |&into| phrase_cosine(playing, out, next, into) as f32)).collect();
+        if self.held.fetch_add(sounds.len(), std::sync::atomic::Ordering::Relaxed) >= self.most {
+            for shard in &self.shards {
+                shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+            self.held.store(sounds.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+        shard.lock().unwrap_or_else(|e| e.into_inner()).insert(key, sounds.clone());
+        sounds
     }
 }
 
@@ -194,11 +269,13 @@ pub fn same_recording(a: &Track, b: &Track) -> bool {
 /// name; either way with whatever is in brackets set aside, where catalogues
 /// put the edit, the version and their own ids.
 pub fn same_song(a: &Track, b: &Track) -> bool {
-    let (a, b) = (song(a), song(b));
+    let (a, b) = (&a.fingerprint().song, &b.fingerprint().song);
     !a.is_empty() && a == b
 }
 
-fn song(track: &Track) -> String {
+/// The song a track is, as `same_song` compares it: worked out once a track,
+/// kept in its fingerprint, as it is asked of every pair a plan weighs.
+pub(crate) fn song(track: &Track) -> String {
     let name = match &track.origin {
         Some(origin) => format!("{} {}", origin.item.artist, origin.item.title),
         None => track.name(),
@@ -234,33 +311,39 @@ fn dot(a: &[f32], b: &[f32]) -> f64 {
 /// `transitions` with one per recording, best first kept: copies are looked
 /// for only among what is about as long, so a long list costs no more than
 /// its length.
-fn one_per_recording<T: Borrow<Track>>(transitions: Vec<Transition>, others: &[T]) -> Vec<Transition> {
-    let mut kept: Vec<Transition> = Vec::with_capacity(transitions.len());
+///
+/// Of those, only the first `limit` that `keep` takes: the copies are still
+/// told apart among all of the list above them, so they are the same ones.
+fn one_per_recording<T: Borrow<Track>>(transitions: Vec<Transition>, others: &[T], keep: impl Fn(&Transition) -> bool, limit: usize) -> Vec<Transition> {
+    let mut out: Vec<Transition> = Vec::new();
+    // Every recording met so far, kept or not, by its length.
     let mut by_length: std::collections::HashMap<i64, Vec<usize>> = std::collections::HashMap::new();
     for transition in transitions {
+        if out.len() >= limit {
+            break;
+        }
         let track = others[transition.to].borrow();
         let second = track.analysis.seconds.round() as i64;
         let reach = SAME_LENGTH.ceil() as i64 + 1;
         let copy = (second - reach..=second + reach)
             .filter_map(|s| by_length.get(&s))
             .flatten()
-            .any(|&k| same_recording(others[kept[k].to].borrow(), track));
+            .any(|&k| same_recording(others[k].borrow(), track));
         if !copy {
-            by_length.entry(second).or_default().push(kept.len());
-            kept.push(transition);
+            by_length.entry(second).or_default().push(transition.to);
+            if keep(&transition) {
+                out.push(transition);
+            }
         }
     }
-    kept
+    out
 }
 
 /// The closest any phrase late in `playing` comes to one early in `next`,
 /// if `next` has a phrase to come in on.
 fn best_sound(playing: &Track, next: &Track) -> Option<f64> {
-    let ins = entries(next);
-    half(playing, false)
-        .iter()
-        .flat_map(|&out| ins.iter().map(move |&into| cosine(&playing.segments[out].embedding, &next.segments[into].embedding)))
-        .max_by(f64::total_cmp)
+    let (outs, ins) = (playing.phrases(), next.phrases());
+    outs.exits.iter().flat_map(|&out| ins.entries.iter().map(move |&into| phrase_cosine(playing, out, next, into))).max_by(f64::total_cmp)
 }
 
 /// How a transition hands over, when it is not left to the render's settings.
@@ -368,29 +451,54 @@ pub fn from_allowed<T: Borrow<Track> + Sync>(
     options: &Options,
     allowed: impl Fn(usize, &Track) -> bool + Sync,
 ) -> Vec<Transition> {
+    from_allowed_kept(playing, others, options, allowed, |_| true, usize::MAX)
+}
+
+/// `from_allowed`, of which only the first `limit` that `keep` takes are
+/// wanted, in order: the copies of a recording are told apart only as far
+/// down the list as that, the same ones `from_allowed` would keep, rather
+/// than all the way, which compares each with every track as long.
+pub fn from_allowed_kept<T: Borrow<Track> + Sync>(
+    playing: &Track,
+    others: &[T],
+    options: &Options,
+    allowed: impl Fn(usize, &Track) -> bool + Sync,
+    keep: impl Fn(&Transition) -> bool,
+    limit: usize,
+) -> Vec<Transition> {
     let Some(bpm) = options.tempo.or(playing.bpm()).filter(|b| b.is_finite() && *b > 0.0) else {
         return Vec::new();
     };
-    let outs = half(playing, false);
+    let outs = &playing.phrases().exits;
     let floor = options.sound.floor();
 
     // Each track's best pair of phrases first, by how alike they sound and
     // how evenly the energy carries over.
     let candidate = |(to, next): (usize, &Track)| -> Option<Transition> {
-        if next.path == playing.path || !allowed(to, next) || same_recording(playing, next) {
+        if next.path == playing.path {
             return None;
         }
         {
+            // The tempo and key first: cheap, and most of a library fails
+            // them, before what is allowed, which compares names.
             let fit = Fit::of(playing, next, bpm, options)?;
+            if !allowed(to, next) || same_recording(playing, next) {
+                return None;
+            }
 
             // Every pair of phrases scored whole, and the best kept: a pair
             // that sounds a touch less alike but keeps two voices apart,
             // whose phrases share a key, or that lands a drop, is the better
             // mix.
-            let ins = entries(next);
-            outs.iter()
-                .flat_map(|&out| ins.iter().map(move |&into| (out, into)))
-                .map(|(out, into)| score_pair(playing, next, to, out, into, &fit, options))
+            let ins = &next.phrases().entries;
+            let kept = options.pairs.as_ref().map(|pairs| pairs.sounds(playing, next));
+            let sound_of = |o: usize, i: usize| match &kept {
+                Some(kept) => kept[o * ins.len() + i] as f64,
+                None => phrase_cosine(playing, outs[o], next, ins[i]),
+            };
+            (0..outs.len())
+                .flat_map(|o| (0..ins.len()).map(move |i| (o, i)))
+                .map(|(o, i)| score_pair(playing, next, to, outs[o], ins[i], sound_of(o, i), &fit, options))
                 // A pair that sounds nothing alike is no mix, however well
                 // its tempo and key would carry it.
                 .filter(|t| t.sound >= floor)
@@ -418,7 +526,7 @@ pub fn from_allowed<T: Borrow<Track> + Sync>(
 
     best.sort_by(|a, b| b.score.total_cmp(&a.score));
     // One way into each recording: the best of its copies.
-    one_per_recording(best, others)
+    one_per_recording(best, others, keep, limit)
 }
 
 /// What two tracks share whatever phrases are mixed: the tempo ratio, the key
@@ -447,16 +555,18 @@ impl Fit {
             ratio,
             key_steps,
             track_key: key_score(key_steps),
-            tempo: TEMPO * (1.0 - stretch / options.max_stretch),
+            // No stretch allowed: only an exact tempo got here, which fits
+            // fully, rather than 0/0.
+            tempo: if options.max_stretch > 0.0 { TEMPO * (1.0 - stretch / options.max_stretch) } else { TEMPO },
         })
     }
 }
 
 /// One phrase pair scored whole. `from_allowed` and `pairs` both score
 /// through this, so a pair never scores differently in the two.
-fn score_pair(playing: &Track, next: &Track, to: usize, out: usize, into: usize, fit: &Fit, options: &Options) -> Transition {
+#[allow(clippy::too_many_arguments)]
+fn score_pair(playing: &Track, next: &Track, to: usize, out: usize, into: usize, sound: f64, fit: &Fit, options: &Options) -> Transition {
     let (a, b) = (&playing.segments[out], &next.segments[into]);
-    let sound = cosine(&a.embedding, &b.embedding);
     let energy = a.loudness.zip(b.loudness).map(|(a, b)| b - a);
     let energy_score = energy.map_or(0.5, |e| 1.0 - (e.abs() / ENERGY_RANGE).min(1.0));
     let phrase_key = match (&a.key, &b.key) {
@@ -507,14 +617,14 @@ pub fn pairs(playing: &Track, next: &Track, to: usize, options: &Options, out_af
     };
     let outs: Vec<usize> = match out_after {
         Some(after) => (0..playing.segments.len()).filter(|&i| playing.segments[i].start >= after).collect(),
-        None => half(playing, false),
+        None => playing.phrases().exits.clone(),
     };
     let floor = options.sound.floor();
-    let ins = entries(next);
+    let ins = &next.phrases().entries;
     let mut ways: Vec<Transition> = outs
         .iter()
         .flat_map(|&out| ins.iter().map(move |&into| (out, into)))
-        .map(|(out, into)| score_pair(playing, next, to, out, into, &fit, options))
+        .map(|(out, into)| score_pair(playing, next, to, out, into, phrase_cosine(playing, out, next, into), &fit, options))
         .filter(|t| t.sound >= floor)
         .collect();
     // Of equal scores the later pair first, as `max_by` picks in `from_allowed`.
@@ -538,7 +648,7 @@ fn key_score(steps: Option<u32>) -> f64 {
 /// The segments a track can be mixed into: those in its first half that
 /// start on a downbeat, so the bars of the two tracks line up. A lead-in
 /// from the first beat that is not a bar's first is left out.
-fn entries(track: &Track) -> Vec<usize> {
+pub(crate) fn entries(track: &Track) -> Vec<usize> {
     let downbeats = &track.analysis.downbeats;
     let on_bar = |i: &usize| {
         let start = track.segments[*i].start;
@@ -556,7 +666,7 @@ fn entries(track: &Track) -> Vec<usize> {
 
 /// Segment indices in a track's first half, or its second. A track too short
 /// to have both gets all of them.
-fn half(track: &Track, first: bool) -> Vec<usize> {
+pub(crate) fn half(track: &Track, first: bool) -> Vec<usize> {
     let middle = track.analysis.seconds / 2.0;
     let picked: Vec<usize> = track
         .segments
@@ -588,15 +698,97 @@ pub fn fold(mut ratio: f64) -> f64 {
     ratio
 }
 
+/// The cosine of phrase `out` of `playing` and `into` of `next`, their
+/// lengths kept with the tracks: only the dot product is worked out here.
+fn phrase_cosine(playing: &Track, out: usize, next: &Track, into: usize) -> f64 {
+    let (na, nb) = (playing.phrases().norms[out], next.phrases().norms[into]);
+    (dot_lanes(&playing.segments[out].embedding, &next.segments[into].embedding) / (na * nb).max(1e-9)) as f64
+}
+
+/// The dot product in `LANES` lanes: the innermost loop of planning a set,
+/// run for every pair of phrases weighed.
+fn dot_lanes(a: &[f32], b: &[f32]) -> f32 {
+    let mut lanes = [0f32; LANES];
+    let (a_chunks, b_chunks) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let (a_rest, b_rest) = (a_chunks.remainder(), b_chunks.remainder());
+    for (x, y) in a_chunks.zip(b_chunks) {
+        for lane in 0..LANES {
+            lanes[lane] += x[lane] * y[lane];
+        }
+    }
+    lanes.iter().sum::<f32>() + a_rest.iter().zip(b_rest).map(|(x, y)| x * y).sum::<f32>()
+}
+
+/// Lanes summed side by side: a float sum in one chain can't be reordered,
+/// so the compiler can't spread it over vector registers; eight chains can.
+const LANES: usize = 8;
+
+/// The cosine of two embeddings, the dot product and both lengths in one
+/// pass over them, eight lanes at a time: what `phrase_cosine` works out
+/// with the lengths kept, checked against it.
+#[cfg(test)]
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
-    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    (dot / (norm(a) * norm(b)).max(1e-9)) as f64
+    let (mut dot, mut aa, mut bb) = ([0f32; LANES], [0f32; LANES], [0f32; LANES]);
+    let (a_chunks, b_chunks) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let (a_rest, b_rest) = (a_chunks.remainder(), b_chunks.remainder());
+    for (x, y) in a_chunks.zip(b_chunks) {
+        for lane in 0..LANES {
+            dot[lane] += x[lane] * y[lane];
+            aa[lane] += x[lane] * x[lane];
+            bb[lane] += y[lane] * y[lane];
+        }
+    }
+    let (mut dot, mut aa, mut bb) = (dot.iter().sum::<f32>(), aa.iter().sum::<f32>(), bb.iter().sum::<f32>());
+    for (x, y) in a_rest.iter().zip(b_rest) {
+        dot += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    (dot / (aa.sqrt() * bb.sqrt()).max(1e-9)) as f64
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A copy of a track, changed, weighs its phrases as it now is, not
+    /// as the track it was copied from was worked out.
+    #[test]
+    fn a_copy_forgets_its_phrases() {
+        let one = track("Artist - One", &[0, 1, 2, 3, 4, 5, 6, 7], false);
+        let exits = one.phrases().exits.clone();
+        let mut longer = one.clone();
+        longer.analysis.seconds *= 1.5;
+        assert_ne!(longer.phrases().exits, exits);
+    }
+
+    /// The pairs spread over every shard, not a few: tracks sit at
+    /// addresses alike in their lowest bits.
+    #[test]
+    fn pairs_spread_over_the_shards() {
+        let library: Vec<Track> = (0..40).map(|i| track(&format!("Artist - {i}"), &[0, 1, 2, 3], false)).collect();
+        let cache = PairCache::new(usize::MAX);
+        for a in &library {
+            for b in &library {
+                cache.sounds(a, b);
+            }
+        }
+        let used = cache.shards.iter().filter(|shard| !shard.lock().unwrap().is_empty()).count();
+        assert!(used > PAIR_SHARDS * 3 / 4, "{used} of {PAIR_SHARDS} shards");
+    }
+
+    #[test]
+    fn the_cosine_is_the_same_in_eight_lanes() {
+        let a: Vec<f32> = (0..515).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let b: Vec<f32> = (0..515).map(|i| ((i * 53 % 89) as f32 - 44.0) / 44.0).collect();
+        let dot: f64 = a.iter().zip(&b).map(|(x, y)| (*x as f64) * (*y as f64)).sum();
+        let norm = |v: &[f32]| v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+        assert!((cosine(&a, &b) - dot / (norm(&a) * norm(&b))).abs() < 1e-5);
+        assert_eq!(cosine(&[0.0; 9], &[1.0; 9]), 0.0);
+        let lanes = dot_lanes(&a, &b) as f64 / (norm(&a) * norm(&b));
+        assert!((lanes - dot / (norm(&a) * norm(&b))).abs() < 1e-5);
+    }
+
     use crate::segments::Segment;
     use crate::{Analysis, Grid};
 
@@ -641,6 +833,7 @@ pub(crate) mod tests {
             origin: None,
             vocals: None,
             fingerprint: Default::default(),
+            phrases: Default::default(),
             analysis: Analysis {
                 seconds,
                 grid: Some(Grid { bpm: 120.0, first_beat: 0.0, rms_ms: 0.0, on_grid: 1.0, steady: true }),

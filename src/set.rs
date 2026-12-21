@@ -8,6 +8,7 @@
 //! carried forward, each grown by its best few next steps, and the set with
 //! the best average transition wins.
 
+use std::collections::HashSet;
 use crate::library::Track;
 use crate::transitions::{self, fold, same_recording, same_song, Transition};
 use std::borrow::Borrow;
@@ -42,6 +43,14 @@ pub struct Options {
     /// in stretches is. `None` measures it over `library`, which is most of
     /// a short plan's time.
     pub sound: Option<transitions::SoundScale>,
+    /// The tempo the plan plays at, every track stretched to it: that of the
+    /// run it carries on, when it is one stretch of a longer one, which is
+    /// rendered at its first track's tempo. `None` plays at the first
+    /// track's own.
+    pub tempo: Option<f64>,
+    /// Where the sounds of the pairs weighed are kept for the next plan:
+    /// see `transitions::PairCache`.
+    pub pairs: Option<std::sync::Arc<transitions::PairCache>>,
 }
 
 
@@ -69,6 +78,8 @@ impl Default for Options {
             min_transition: MIN_TRANSITION,
             avoid: Vec::new(),
             sound: None,
+            tempo: None,
+            pairs: None,
         }
     }
 }
@@ -94,11 +105,12 @@ impl Plan {
 /// The best set from `library[first]` that reaches `options.seconds`, or the
 /// longest one there is if the library runs out first.
 pub fn plan<T: Borrow<Track> + Sync>(library: &[T], first: usize, options: &Options) -> Option<Plan> {
-    let master = library[first].borrow().bpm()?;
+    let master = options.tempo.filter(|bpm| bpm.is_finite() && *bpm > 0.0).or_else(|| library[first].borrow().bpm())?;
     let ranking = transitions::Options {
         max_stretch: options.max_stretch,
         tempo: Some(master),
         sound: options.sound.unwrap_or_else(|| transitions::SoundScale::of(library)),
+        pairs: options.pairs.clone(),
     };
 
     let mut beam = vec![Plan {
@@ -111,7 +123,7 @@ pub fn plan<T: Borrow<Track> + Sync>(library: &[T], first: usize, options: &Opti
     while !beam.is_empty() {
         let mut grown = Vec::new();
         for plan in &beam {
-            let steps = grow(library, plan, options, &ranking, master, &[]);
+            let steps = grow(library, plan, options, &ranking, master, &[], None);
             if steps.is_empty() {
                 finished.push(plan.clone());
             }
@@ -145,25 +157,30 @@ pub fn plan<T: Borrow<Track> + Sync>(library: &[T], first: usize, options: &Opti
 /// `plan` grown by each of its best few next steps: tracks not already in it
 /// or in `options.avoid` or `also_avoid`, nor another edit of one of those,
 /// played long enough before leaving and moved to well enough.
-fn grow<T: Borrow<Track> + Sync>(library: &[T], plan: &Plan, options: &Options, ranking: &transitions::Options, master: f64, also_avoid: &[usize]) -> Vec<Plan> {
+fn grow<T: Borrow<Track> + Sync>(
+    library: &[T],
+    plan: &Plan,
+    options: &Options,
+    ranking: &transitions::Options,
+    master: f64,
+    also_avoid: &[usize],
+    only: Option<&HashSet<usize>>,
+) -> Vec<Plan> {
     let rate = |track: &Track| track.bpm().map_or(1.0, |bpm| fold(bpm / master));
     let last = *plan.tracks.last().expect("a plan has a first track");
     let playing = library[last].borrow();
     // Where the playing track came in, in its own seconds.
     let entered = plan.transitions.last().map_or(0.0, |t| playing.segments[t.into].start);
     let liked = |i: usize| options.like.as_ref().map_or(1.0, |like| like[i]);
-    let steps = transitions::from_allowed(playing, library, ranking, |i, next| {
-        // Nor another edit of a song already in it.
-        let played = plan.tracks.iter().chain(&options.avoid).chain(also_avoid).any(|&p| p == i || same_recording(library[p].borrow(), next) || same_song(library[p].borrow(), next));
-        !played && steady(next) && liked(i) >= LIKE_FLOOR
-    });
     let long_enough = |step: &Transition| (playing.segments[step.out].start - entered) * rate(playing) >= plays_for(playing, rate(playing), options);
     let good = |step: &Transition| step.score >= options.min_transition;
+    let steps = transitions::from_allowed_kept(playing, library, ranking, |i, next| {
+        // Nor another edit of a song already in it.
+        let played = plan.tracks.iter().chain(&options.avoid).chain(also_avoid).any(|&p| p == i || same_recording(library[p].borrow(), next) || same_song(library[p].borrow(), next));
+        only.is_none_or(|only| only.contains(&i)) && !played && steady(next) && liked(i) >= LIKE_FLOOR
+    }, |step| long_enough(step) && good(step), options.branch);
     steps
         .into_iter()
-        .filter(long_enough)
-        .filter(good)
-        .take(options.branch)
         .map(|step| {
             let leaves = playing.segments[step.out].start;
             let mut next = plan.clone();
@@ -186,11 +203,32 @@ pub fn bridge<T: Borrow<Track> + Sync>(library: &[T], first: usize, last: usize,
     if first == last {
         return None;
     }
-    let master = library[first].borrow().bpm()?;
+    let master = options.tempo.filter(|bpm| bpm.is_finite() && *bpm > 0.0).or_else(|| library[first].borrow().bpm())?;
     let ranking = transitions::Options {
         max_stretch: options.max_stretch,
         tempo: Some(master),
         sound: options.sound.unwrap_or_else(|| transitions::SoundScale::of(library)),
+        pairs: options.pairs.clone(),
+    };
+    let closer = library[last].borrow();
+    // The tracks that mix into `last` at all: the run's last middle track is
+    // one of them. Looked for first, so a run into a track nothing mixes
+    // into is given up at once, and the beam's last step keeps to them
+    // rather than growing blind and finding at the end that none arrive.
+    let arrive = |i: usize| {
+        i != first
+            && i != last
+            && steady(library[i].borrow())
+            && transitions::pairs(library[i].borrow(), closer, last, &ranking, None).iter().any(|step| step.score >= options.min_transition)
+    };
+    let into_last: HashSet<usize> = if between == 0 {
+        HashSet::new()
+    } else {
+        let found: HashSet<usize> = (0..library.len()).filter(|&i| arrive(i)).collect();
+        if found.is_empty() {
+            return None;
+        }
+        found
     };
     let mut beam = vec![Plan {
         tracks: vec![first],
@@ -198,14 +236,14 @@ pub fn bridge<T: Borrow<Track> + Sync>(library: &[T], first: usize, last: usize,
         seconds: 0.0,
         score: 0.0,
     }];
-    for _ in 0..between {
-        let mut grown: Vec<Plan> = beam.iter().flat_map(|plan| grow(library, plan, options, &ranking, master, &[last])).collect();
+    for step in 0..between {
+        let only = (step + 1 == between).then_some(&into_last);
+        let mut grown: Vec<Plan> = beam.iter().flat_map(|plan| grow(library, plan, options, &ranking, master, &[last], only)).collect();
         grown.sort_by(|a, b| b.mean_score().total_cmp(&a.mean_score()));
         grown.truncate(options.beam);
         beam = grown;
     }
 
-    let closer = library[last].borrow();
     beam.into_iter()
         .filter_map(|mut plan| {
             let playing = library[*plan.tracks.last().expect("a plan has a first track")].borrow();
@@ -300,6 +338,44 @@ mod tests {
         assert_eq!(a.tracks, b.tracks);
         let (a, b) = (bridge(&library, 0, 5, 2, &small()).expect("a bridge"), bridge(&library, 0, 5, 2, &Options { sound: Some(measured), ..small() }).expect("a bridge"));
         assert_eq!(a.tracks, b.tracks);
+    }
+
+    /// A bridge carrying on a run plays at the run's tempo: a closer within
+    /// reach of its first track but not of the run is not reached.
+    #[test]
+    fn a_bridge_plays_at_the_tempo_given() {
+        let mut library = crowd();
+        let at = |track: &mut Track, bpm: f64| track.analysis.grid.as_mut().expect("a grid").bpm = bpm;
+        for track in &mut library {
+            at(track, 120.0);
+        }
+        at(&mut library[5], 127.0);
+        assert!(bridge(&library, 0, 5, 2, &small()).is_some(), "5.8% off its first track: reached");
+        assert!(bridge(&library, 0, 5, 2, &Options { tempo: Some(115.0), ..small() }).is_none(), "10.4% off the run: not");
+        let plan = plan(&library, 0, &Options { tempo: Some(115.0), ..small() }).expect("a set");
+        assert!(!plan.tracks.contains(&5));
+    }
+
+    /// Plans with their pairs' sounds kept are the plans without, and the
+    /// next plan over the same tracks finds them kept.
+    #[test]
+    fn a_plan_with_its_pairs_kept_is_the_same_plan() {
+        let library = crowd();
+        let long = Options { seconds: 20.0 * 60.0, ..small() };
+        let pairs = std::sync::Arc::new(transitions::PairCache::new(1000));
+        let kept = Options { pairs: Some(pairs.clone()), ..long.clone() };
+        let (a, b) = (plan(&library, 0, &long).expect("a set"), plan(&library, 0, &kept).expect("a set"));
+        assert_eq!(a.tracks, b.tracks);
+        assert_eq!(a.score, b.score);
+        let held = pairs.len();
+        assert!(held > 0);
+        assert_eq!(plan(&library, 0, &kept).expect("a set").tracks, a.tracks);
+        assert_eq!(pairs.len(), held, "nothing worked out again");
+        assert_eq!(bridge(&library, 0, 5, 2, &small()).map(|p| p.tracks), bridge(&library, 0, 5, 2, &Options { pairs: Some(pairs.clone()), ..small() }).map(|p| p.tracks));
+        // Past what it may hold, it starts again rather than growing.
+        let small_cache = std::sync::Arc::new(transitions::PairCache::new(40));
+        plan(&library, 0, &Options { pairs: Some(small_cache.clone()), ..long }).expect("a set");
+        assert!(small_cache.len() < 40 + 64, "at most one pair's sounds past it: {}", small_cache.len());
     }
 
     #[test]

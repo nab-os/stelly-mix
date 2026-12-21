@@ -256,7 +256,7 @@ impl Set {
             return Ok(());
         };
         let master = library[first].bpm().context("the first track has no tempo to hold the set at")?;
-        let ranking = crate::transitions::Options { max_stretch, tempo: Some(master), sound };
+        let ranking = crate::transitions::Options { max_stretch, tempo: Some(master), sound, ..Default::default() };
 
         let mut steps = Vec::new();
         for pair in at.windows(2) {
@@ -341,7 +341,7 @@ impl Set {
             return Vec::new();
         };
         let Some(master) = library[first].bpm() else { return Vec::new() };
-        let ranking = crate::transitions::Options { max_stretch, tempo: Some(master), sound };
+        let ranking = crate::transitions::Options { max_stretch, tempo: Some(master), sound, ..Default::default() };
         // Everything the set already holds: offering one it is already
         // playing is a menu item that makes the set worse.
         let held: Vec<usize> = self.resolved(library).into_iter().flatten().collect();
