@@ -748,6 +748,17 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 pub(crate) mod tests {
     use super::*;
 
+    /// A copy of a track, changed, weighs its phrases as it now is, not
+    /// as the track it was copied from was worked out.
+    #[test]
+    fn a_copy_forgets_its_phrases() {
+        let one = track("Artist - One", &[0, 1, 2, 3, 4, 5, 6, 7], false);
+        let exits = one.phrases().exits.clone();
+        let mut longer = one.clone();
+        longer.analysis.seconds *= 1.5;
+        assert_ne!(longer.phrases().exits, exits);
+    }
+
     #[test]
     fn the_cosine_is_the_same_in_eight_lanes() {
         let a: Vec<f32> = (0..515).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();

@@ -48,7 +48,25 @@ pub struct Track {
     /// embedding is: worked out once when asked, as every plan asks them of
     /// each candidate it weighs.
     #[serde(skip)]
-    pub phrases: std::sync::OnceLock<Phrases>,
+    pub phrases: Forgotten<Phrases>,
+}
+
+/// A value worked out from a track once and kept with it, which a copy of
+/// the track does not keep: a copy is often made to be changed, as the
+/// mixer does a track's length to choose among other phrases.
+#[derive(Debug)]
+pub struct Forgotten<T>(std::sync::OnceLock<T>);
+
+impl<T> Default for Forgotten<T> {
+    fn default() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+}
+
+impl<T> Clone for Forgotten<T> {
+    fn clone(&self) -> Self {
+        Self(std::sync::OnceLock::new())
+    }
 }
 
 /// See `Track::phrases`.
@@ -88,7 +106,7 @@ impl Track {
     }
 
     pub fn phrases(&self) -> &Phrases {
-        self.phrases.get_or_init(|| Phrases {
+        self.phrases.0.get_or_init(|| Phrases {
             exits: crate::transitions::half(self, false),
             entries: crate::transitions::entries(self),
             norms: self.segments.iter().map(|segment| segment.embedding.iter().map(|v| v * v).sum::<f32>().sqrt()).collect(),
