@@ -37,10 +37,11 @@ pub struct Segment {
 /// An embedding on disk as base64 of little-endian 16-bit floats: 1.4KB for
 /// 512 dimensions where JSON numbers took 6–7KB, and a cosine unchanged to
 /// the fourth decimal. Entries written before read as the numbers they hold.
+///
+/// Base64 text in JSON; raw bytes in a binary format such as CBOR, where
+/// text would be a third bigger and decoded again. Read back from either, or
+/// from a list of numbers.
 pub mod compact {
-    //! An embedding as 16-bit floats: base64 text in JSON, raw bytes in a
-    //! binary format such as CBOR, where text would be a third bigger and
-    //! decoded again. Read back from either, or from a list of numbers.
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use serde::de::{self, SeqAccess, Visitor};
@@ -65,7 +66,7 @@ pub mod compact {
     }
 
     fn halves<E: de::Error>(bytes: &[u8]) -> Result<Vec<f32>, E> {
-        if bytes.len() % 2 != 0 {
+        if !bytes.len().is_multiple_of(2) {
             return Err(E::custom("an embedding of half a float"));
         }
         Ok(bytes.chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()).collect())

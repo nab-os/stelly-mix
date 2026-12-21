@@ -48,6 +48,9 @@ pub struct Options {
     /// rendered at its first track's tempo. `None` plays at the first
     /// track's own.
     pub tempo: Option<f64>,
+    /// Where the sounds of the pairs weighed are kept for the next plan:
+    /// see `transitions::PairCache`.
+    pub pairs: Option<std::sync::Arc<transitions::PairCache>>,
 }
 
 
@@ -76,6 +79,7 @@ impl Default for Options {
             avoid: Vec::new(),
             sound: None,
             tempo: None,
+            pairs: None,
         }
     }
 }
@@ -106,6 +110,7 @@ pub fn plan<T: Borrow<Track> + Sync>(library: &[T], first: usize, options: &Opti
         max_stretch: options.max_stretch,
         tempo: Some(master),
         sound: options.sound.unwrap_or_else(|| transitions::SoundScale::of(library)),
+        pairs: options.pairs.clone(),
     };
 
     let mut beam = vec![Plan {
@@ -203,6 +208,7 @@ pub fn bridge<T: Borrow<Track> + Sync>(library: &[T], first: usize, last: usize,
         max_stretch: options.max_stretch,
         tempo: Some(master),
         sound: options.sound.unwrap_or_else(|| transitions::SoundScale::of(library)),
+        pairs: options.pairs.clone(),
     };
     let closer = library[last].borrow();
     // The tracks that mix into `last` at all: the run's last middle track is
@@ -348,6 +354,28 @@ mod tests {
         assert!(bridge(&library, 0, 5, 2, &Options { tempo: Some(115.0), ..small() }).is_none(), "10.4% off the run: not");
         let plan = plan(&library, 0, &Options { tempo: Some(115.0), ..small() }).expect("a set");
         assert!(!plan.tracks.contains(&5));
+    }
+
+    /// Plans with their pairs' sounds kept are the plans without, and the
+    /// next plan over the same tracks finds them kept.
+    #[test]
+    fn a_plan_with_its_pairs_kept_is_the_same_plan() {
+        let library = crowd();
+        let long = Options { seconds: 20.0 * 60.0, ..small() };
+        let pairs = std::sync::Arc::new(transitions::PairCache::new(1000));
+        let kept = Options { pairs: Some(pairs.clone()), ..long.clone() };
+        let (a, b) = (plan(&library, 0, &long).expect("a set"), plan(&library, 0, &kept).expect("a set"));
+        assert_eq!(a.tracks, b.tracks);
+        assert_eq!(a.score, b.score);
+        let held = pairs.len();
+        assert!(held > 0);
+        assert_eq!(plan(&library, 0, &kept).expect("a set").tracks, a.tracks);
+        assert_eq!(pairs.len(), held, "nothing worked out again");
+        assert_eq!(bridge(&library, 0, 5, 2, &small()).map(|p| p.tracks), bridge(&library, 0, 5, 2, &Options { pairs: Some(pairs.clone()), ..small() }).map(|p| p.tracks));
+        // Past what it may hold, it starts again rather than growing.
+        let small_cache = std::sync::Arc::new(transitions::PairCache::new(3));
+        plan(&library, 0, &Options { pairs: Some(small_cache.clone()), ..long }).expect("a set");
+        assert!(small_cache.len() <= 3);
     }
 
     #[test]

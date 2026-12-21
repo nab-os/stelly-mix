@@ -71,6 +71,9 @@ pub struct Options {
     /// What a best pair's sound is scored against; `SoundScale::of` the
     /// library, ideally.
     pub sound: SoundScale,
+    /// Where the sounds of the pairs of tracks weighed are kept, from one
+    /// plan to the next; none works each out every time.
+    pub pairs: Option<std::sync::Arc<PairCache>>,
 }
 
 impl Default for Options {
@@ -79,7 +82,76 @@ impl Default for Options {
             max_stretch: 0.06,
             tempo: None,
             sound: SoundScale::default(),
+            pairs: None,
         }
+    }
+}
+
+/// How many shards a `PairCache` splits its pairs among, so the threads
+/// weighing a library at once seldom wait on each other.
+const PAIR_SHARDS: usize = 64;
+
+/// The sound of every pair of phrases two tracks would be mixed through —
+/// out of one's second half, into the other's first — kept for the next
+/// plan that weighs the same two: the costly part of weighing a pair, and
+/// the same whatever the tempo or the scale it is scored at. A night is
+/// planned in many stretches over mostly the same tracks, and planned again
+/// over many of them.
+///
+/// Tracks are told apart by where they are, so a cache is for one library's
+/// tracks, which stay put while it is in use: a new library wants a new one.
+/// Past `most` pairs it starts again empty.
+pub struct PairCache {
+    shards: Vec<std::sync::Mutex<PairShard>>,
+    held: std::sync::atomic::AtomicUsize,
+    most: usize,
+}
+
+/// Each pair's sounds by where its two tracks are: see `PairCache`.
+type PairShard = std::collections::HashMap<(usize, usize), std::sync::Arc<[f32]>>;
+
+impl std::fmt::Debug for PairCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "PairCache({} pairs)", self.held.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl PairCache {
+    pub fn new(most: usize) -> Self {
+        Self {
+            shards: (0..PAIR_SHARDS).map(|_| Default::default()).collect(),
+            held: Default::default(),
+            most,
+        }
+    }
+
+    /// How many pairs it holds.
+    pub fn len(&self) -> usize {
+        self.held.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The sounds of `playing`'s exits against `next`'s entries, exit by
+    /// exit: see `Phrases`.
+    fn sounds(&self, playing: &Track, next: &Track) -> std::sync::Arc<[f32]> {
+        let key = (playing as *const Track as usize, next as *const Track as usize);
+        let shard = &self.shards[(key.0.wrapping_mul(31) ^ key.1).wrapping_mul(0x9E37_79B9) % PAIR_SHARDS];
+        if let Some(found) = shard.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return found.clone();
+        }
+        let (outs, ins) = (&playing.phrases().exits, &next.phrases().entries);
+        let sounds: std::sync::Arc<[f32]> = outs.iter().flat_map(|&out| ins.iter().map(move |&into| phrase_cosine(playing, out, next, into) as f32)).collect();
+        if self.held.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.most {
+            for shard in &self.shards {
+                shard.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+            self.held.store(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        shard.lock().unwrap_or_else(|e| e.into_inner()).insert(key, sounds.clone());
+        sounds
     }
 }
 
@@ -416,9 +488,14 @@ pub fn from_allowed_kept<T: Borrow<Track> + Sync>(
             // whose phrases share a key, or that lands a drop, is the better
             // mix.
             let ins = &next.phrases().entries;
-            outs.iter()
-                .flat_map(|&out| ins.iter().map(move |&into| (out, into)))
-                .map(|(out, into)| score_pair(playing, next, to, out, into, &fit, options))
+            let kept = options.pairs.as_ref().map(|pairs| pairs.sounds(playing, next));
+            let sound_of = |o: usize, i: usize| match &kept {
+                Some(kept) => kept[o * ins.len() + i] as f64,
+                None => phrase_cosine(playing, outs[o], next, ins[i]),
+            };
+            (0..outs.len())
+                .flat_map(|o| (0..ins.len()).map(move |i| (o, i)))
+                .map(|(o, i)| score_pair(playing, next, to, outs[o], ins[i], sound_of(o, i), &fit, options))
                 // A pair that sounds nothing alike is no mix, however well
                 // its tempo and key would carry it.
                 .filter(|t| t.sound >= floor)
@@ -484,9 +561,9 @@ impl Fit {
 
 /// One phrase pair scored whole. `from_allowed` and `pairs` both score
 /// through this, so a pair never scores differently in the two.
-fn score_pair(playing: &Track, next: &Track, to: usize, out: usize, into: usize, fit: &Fit, options: &Options) -> Transition {
+#[allow(clippy::too_many_arguments)]
+fn score_pair(playing: &Track, next: &Track, to: usize, out: usize, into: usize, sound: f64, fit: &Fit, options: &Options) -> Transition {
     let (a, b) = (&playing.segments[out], &next.segments[into]);
-    let sound = phrase_cosine(playing, out, next, into);
     let energy = a.loudness.zip(b.loudness).map(|(a, b)| b - a);
     let energy_score = energy.map_or(0.5, |e| 1.0 - (e.abs() / ENERGY_RANGE).min(1.0));
     let phrase_key = match (&a.key, &b.key) {
@@ -544,7 +621,7 @@ pub fn pairs(playing: &Track, next: &Track, to: usize, options: &Options, out_af
     let mut ways: Vec<Transition> = outs
         .iter()
         .flat_map(|&out| ins.iter().map(move |&into| (out, into)))
-        .map(|(out, into)| score_pair(playing, next, to, out, into, &fit, options))
+        .map(|(out, into)| score_pair(playing, next, to, out, into, phrase_cosine(playing, out, next, into), &fit, options))
         .filter(|t| t.sound >= floor)
         .collect();
     // Of equal scores the later pair first, as `max_by` picks in `from_allowed`.
